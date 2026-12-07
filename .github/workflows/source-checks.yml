@@ -1,0 +1,50 @@
+name: Source and workflow checks
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y shellcheck libswitch-perl
+      - run: bash .ci/check-source.sh
+  workflows:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      # Cache the archive, not the executable; verify it even on a cache hit.
+      - name: Cache actionlint archive
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/actionlint.tar.gz
+          key: actionlint-${{ runner.os }}-${{ runner.arch }}-v1.7.12-8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+      - name: Install checksum-verified actionlint
+        working-directory: ${{ runner.temp }}
+        run: |
+          checksum='8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint.tar.gz'
+          if ! printf '%s\n' "$checksum" | sha256sum --check --status; then
+            rm -f actionlint.tar.gz
+            curl --fail --location --retry 3 --output actionlint.tar.gz \
+              https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          fi
+          printf '%s\n' "$checksum" | sha256sum --check
+          tar -xzf actionlint.tar.gz actionlint
+      - run: '"$RUNNER_TEMP/actionlint" -color'
