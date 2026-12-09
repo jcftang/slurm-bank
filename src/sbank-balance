@@ -44,7 +44,7 @@ cmd_default()
 
 cmd_statement()
 {
-	local opts
+	local -a opts=()
 
 	# define some variables
 	debug "define some variables"
@@ -65,15 +65,15 @@ cmd_statement()
 	# change behaviour of getopt to let perl program take args
 	unset POSIXLY_CORRECT
 
-	[ "${FLAGS_cluster}" != "" ]  && opts="$opts -c ${FLAGS_cluster}"
-	[ "${FLAGS_account}" != "" ]  && opts="$opts -a ${FLAGS_account}"
-	[ "${FLAGS_account2}" != "" ]  && opts="$opts -b ${FLAGS_account2}"
-	[ "${FLAGS_user}" != "" ]  && opts="$opts -u ${FLAGS_user}"
-	[ "${FLAGS_startdate}" != "" ]  && opts="$opts -s ${FLAGS_startdate}"
-	[ ${FLAGS_all} -eq ${FLAGS_TRUE} ] && opts="$opts -A"
-	[ ${FLAGS_useronly} -eq ${FLAGS_TRUE} ] && opts="$opts -U"
+	[ -n "${FLAGS_cluster}" ]  && opts+=(-c "${FLAGS_cluster}")
+	[ -n "${FLAGS_account}" ]  && opts+=(-a "${FLAGS_account}")
+	[ -n "${FLAGS_account2}" ] && opts+=(-b "${FLAGS_account2}")
+	[ -n "${FLAGS_user}" ]     && opts+=(-u "${FLAGS_user}")
+	[ -n "${FLAGS_startdate}" ] && opts+=(-s "${FLAGS_startdate}")
+	[ "${FLAGS_all}" -eq "${FLAGS_TRUE}" ] && opts+=(-A)
+	[ "${FLAGS_useronly}" -eq "${FLAGS_TRUE}" ] && opts+=(-U)
 
-	$SLURMBANK_DIR/_sbank-balance.pl $opts
+	"$SLURMBANK_DIR/_sbank-balance.pl" ${opts[@]+"${opts[@]}"}
 }
 
 cmd_request()
@@ -97,69 +97,75 @@ cmd_request()
 	[ "${FLAGS_time}" -le "0" ] && die "time must be greater than 0"
 
 	# if no account, look for default
-	#[ "${FLAGS_account}" = "" ]  && die "must specify account"
 	if [ -z "${FLAGS_account}" ]
 	then
-		FLAGS_account=$($SLURMBANK_DIR/sbank user account)
+		FLAGS_account=$("$SLURMBANK_DIR/sbank" user account | sed -e 's/^[[:space:]]*//;s/[[:space:]]*$//')
 
 		# if no default, then error
 		if [ -z "${FLAGS_account}" ]
 		then
 			die "no account specified, and no default account configured"
 		else
-			warn "no account specified, using default: $FLAGS_account"
+			warn "no account specified, using default: ${FLAGS_account}"
 		fi
 	fi
 
-
-	if [ "${FLAGS_cluster}" = "" ]
+	if [ -z "${FLAGS_cluster}" ]
 	then
-		FLAGS_cluster=$($SLURMBANK_DIR/sbank cluster list)
+		FLAGS_cluster=$("$SLURMBANK_DIR/sbank" cluster list | sed -e 's/^[[:space:]]*//;s/[[:space:]]*$//')
+		[ -z "${FLAGS_cluster}" ] && die "no cluster specified, and unable to determine local cluster"
 		debug "using local cluster: ${FLAGS_cluster}"
 	fi
 
-	# the balance account - this could be re-worked in a more clever way and check for exitcodes
-	balance_initial=$($SLURMBANK_DIR/sbank balance statement -b ${FLAGS_account})
+	if ! balance_initial=$("$SLURMBANK_DIR/sbank" balance statement -c "${FLAGS_cluster}" -b "${FLAGS_account}"); then
+		die "failed to retrieve balance for account '${FLAGS_account}' on cluster '${FLAGS_cluster}'"
+	fi
+	balance_initial=$(printf '%s' "${balance_initial}" | sed -e 's/^[[:space:]]*//;s/[[:space:]]*$//')
+	if ! [[ "${balance_initial}" =~ ^-?[0-9]+$ ]]; then
+		die "invalid balance returned for account '${FLAGS_account}' on cluster '${FLAGS_cluster}': ${balance_initial}"
+	fi
 	debug "${balance_initial} hours is in the balance of ${FLAGS_account} on ${FLAGS_cluster}"
 
-	balance_post=$(echo "${balance_initial} - ${FLAGS_time}" | bc)
+	balance_post=$(( balance_initial - FLAGS_time ))
 
 	debug "${balance_post} hours remaining in balance after the request"
 
-
-	if [ ${FLAGS_verbose} -eq ${FLAGS_TRUE} ]
+	if [ "${FLAGS_verbose}" -eq "${FLAGS_TRUE}" ]
 	then
-		printf "%-20s = %'10d\n" "Current balance" ${balance_initial}
-		printf "%-20s = %'10d\n" "Requested hours" ${FLAGS_time}
-		if [ "${balance_post}" -gt "0" ]
+		printf "%-20s = %'10d\n" "Current balance" "${balance_initial}"
+		printf "%-20s = %'10d\n" "Requested hours" "${FLAGS_time}"
+		if [ "${balance_post}" -ge "0" ]
 		then
-			printf "%-20s = %'10d\n" "Expected balance" ${balance_post}
+			printf "%-20s = %'10d\n" "Expected balance" "${balance_post}"
 		else
-			printf "%-20s = %'10d  <= warning: job won't run sucessfully\n" "Expected balance" ${balance_post}
+			printf "%-20s = %'10d  <= warning: job won't run successfully\n" "Expected balance" "${balance_post}"
+			return 1
 		fi
 	else
-
-		if [ "${balance_post}" -gt "0" ]
+		if [ "${balance_post}" -ge "0" ]
 		then
-			echo ${balance_post}
+			echo "${balance_post}"
 		else
 			warn "The account does not have enough time to complete your request"
-			echo ${balance_post}
+			echo "${balance_post}"
+			return 1
 		fi
 	fi
 }
 
 cmd_checkscript()
 {
-	local walltime
-	local wall_hours
-	local cpu_hours
-	local tasks
-	local cpus
-	local nodes
-	local acc
-	local arg
-	local line
+	local walltime=""
+	local wall_hours=""
+	local cpu_hours=""
+	local tasks=""
+	local cpus=""
+	local nodes=""
+	local acc=""
+	local flag=""
+	local arg=""
+	local line=""
+	local sbatch_line=""
 
 	# define some variables
 	debug "define some variables"
@@ -173,65 +179,100 @@ cmd_checkscript()
 	debug "parse command line"
 	parse_args "$@"
 
-	[ "${FLAGS_scriptname}" = "" ]  && die "must specify job script name"
+	[ -z "${FLAGS_scriptname}" ]  && die "must specify job script name"
 
 	[ ! -f "${FLAGS_scriptname}" ]  && die "no such file: ${FLAGS_scriptname}"
 	[ ! -r "${FLAGS_scriptname}" ]  && die "unable to read: ${FLAGS_scriptname}"
 
-
-	if [ "${FLAGS_cluster}" = "" ]
+	if [ -z "${FLAGS_cluster}" ]
 	then
-		FLAGS_cluster=$($SLURMBANK_DIR/sbank cluster list)
+		FLAGS_cluster=$("$SLURMBANK_DIR/sbank" cluster list | sed -e 's/^[[:space:]]*//;s/[[:space:]]*$//')
+		[ -z "${FLAGS_cluster}" ] && die "no cluster specified, and unable to determine local cluster"
 		debug "using local cluster: ${FLAGS_cluster}"
 	fi
 
 	# use the filename at the end to avoid starting a subshell and losing the variables
-	while read line
+	while IFS= read -r line || [ -n "$line" ]
 	do
-		if [[ "${line}" =~ ^#SBATCH[[:space:]]-([[:alpha:]])[[:space:]]*([^[:space:]]*) ]]
+		line=${line%$'\r'}
+		if [[ "${line}" =~ ^#SBATCH[[:space:]]+(.*) ]]
 		then
-			flag=${BASH_REMATCH[1]}
-			arg=${BASH_REMATCH[2]}
+			sbatch_line="${BASH_REMATCH[1]}"
+			sbatch_line="${sbatch_line%%#*}"
+			sbatch_line="${sbatch_line#"${sbatch_line%%[![:space:]]*}"}"
+			sbatch_line="${sbatch_line%"${sbatch_line##*[![:space:]]}"}"
 
-			case "${flag}" in
-				t)
-				       walltime=$arg ;;
-				n)
-				       tasks=$arg ;;
-				c)
-				       cpus=$arg ;;
-				N)
-				       nodes=$arg ;;
-				A)
-					acc=$arg ;;
-			esac
+			if [[ "${sbatch_line}" =~ ^--([a-z-]+)(=|[[:space:]]+)([^[:space:]]+) ]]
+			then
+				flag="${BASH_REMATCH[1]}"
+				arg="${BASH_REMATCH[3]}"
+				arg="${arg#\"}" ; arg="${arg%\"}"
+				arg="${arg#\'}" ; arg="${arg%\'}"
+				case "${flag}" in
+					time)          walltime="$arg" ;;
+					ntasks)        tasks="$arg" ;;
+					cpus-per-task) cpus="$arg" ;;
+					nodes)         nodes="$arg" ;;
+					account)       acc="$arg" ;;
+				esac
+			elif [[ "${sbatch_line}" =~ ^-([[:alpha:]])[[:space:]]*([^[:space:]]+) ]]
+			then
+				flag="${BASH_REMATCH[1]}"
+				arg="${BASH_REMATCH[2]}"
+				arg="${arg#\"}" ; arg="${arg%\"}"
+				arg="${arg#\'}" ; arg="${arg%\'}"
+				case "${flag}" in
+					t) walltime="$arg" ;;
+					n) tasks="$arg" ;;
+					c) cpus="$arg" ;;
+					N) nodes="$arg" ;;
+					A) acc="$arg" ;;
+				esac
+			fi
+		elif [[ "${line}" =~ ^[[:space:]]*(#|$) ]]
+		then
+			continue
+		else
+			break
 		fi
-
 	done < "${FLAGS_scriptname}"
 
 	[ -z "$walltime" ] && die "no time parameter set in the script"
-	[ -z "$tasks" -a -z "$nodes" ] && die "at least one of tasks (-n) or nodes (-N) must be set in the script"
+	[ -z "$tasks" ] && [ -z "$nodes" ] && die "at least one of tasks (-n) or nodes (-N) must be set in the script"
 
-
-	wall_hours=$($SLURMBANK_DIR/sbank time calc -t $walltime)
+	if ! wall_hours=$("$SLURMBANK_DIR/sbank" time calc -t "$walltime"); then
+		die "failed to calculate walltime from '$walltime'"
+	fi
 
 	if [ -n "$tasks" ]
 	then
-		cpu_hours=$($SLURMBANK_DIR/sbank time estimate -n $tasks -t $wall_hours)
-	elif [ -n "$nodes" ]
-	then
+		if [ -n "$cpus" ]
+		then
+			if ! cpu_hours=$("$SLURMBANK_DIR/sbank" time estimate -n "$tasks" -c "$cpus" -t "$wall_hours"); then
+				die "failed to estimate cpu hours"
+			fi
+		else
+			if ! cpu_hours=$("$SLURMBANK_DIR/sbank" time estimate -n "$tasks" -t "$wall_hours"); then
+				die "failed to estimate cpu hours"
+			fi
+		fi
+	else
 		if [ -z "$cpus" ]
 		then
-			cpus=$($SLURMBANK_DIR/sbank cluster cpupernode)
+			if ! cpus=$("$SLURMBANK_DIR/sbank" cluster cpupernode -c "${FLAGS_cluster}"); then
+				die "failed to determine cores per node"
+			fi
 			warn "no cores-per-node specified - estimating $cpus"
 		fi
-		cpu_hours=$($SLURMBANK_DIR/sbank time estimate -N $nodes -c $cpus -t $wall_hours)
+		if ! cpu_hours=$("$SLURMBANK_DIR/sbank" time estimate -N "$nodes" -c "$cpus" -t "$wall_hours"); then
+			die "failed to estimate cpu hours"
+		fi
 	fi
 
 	# if no account, look for default
 	if [ -z "$acc" ]
 	then
-		acc=$($SLURMBANK_DIR/sbank user account)
+		acc=$("$SLURMBANK_DIR/sbank" user account | sed -e 's/^[[:space:]]*//;s/[[:space:]]*$//')
 
 		# if no default, then error
 		if [ -z "$acc" ]
@@ -242,11 +283,11 @@ cmd_checkscript()
 		fi
 	fi
 
-	if [ ${FLAGS_verbose} -eq ${FLAGS_TRUE} ]
+	if [ "${FLAGS_verbose}" -eq "${FLAGS_TRUE}" ]
 	then
-		$SLURMBANK_DIR/sbank balance request -a $acc -c ${FLAGS_cluster} -t $cpu_hours -v
+		"$SLURMBANK_DIR/sbank" balance request -a "$acc" -c "${FLAGS_cluster}" -t "$cpu_hours" -v
 	else
-		$SLURMBANK_DIR/sbank balance request -a $acc -c ${FLAGS_cluster} -t $cpu_hours
+		"$SLURMBANK_DIR/sbank" balance request -a "$acc" -c "${FLAGS_cluster}" -t "$cpu_hours"
 	fi
 }
 

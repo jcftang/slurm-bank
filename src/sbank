@@ -72,7 +72,21 @@ main()
 	eval set -- "${FLAGS_ARGV}"
 
 	# sanity checks
+	if [ $# -lt 1 ]; then
+		usage
+		exit 1
+	fi
+
 	SUBCOMMAND="$1"; shift
+
+	case "$SUBCOMMAND" in
+		project|user|deposit|deduct|balance|time|cluster|submit|refund|version)
+			;;
+		*)
+			usage
+			exit 1
+			;;
+	esac
 
 	if [ ! -e "$SLURMBANK_DIR/sbank-$SUBCOMMAND" ]; then
 		usage
@@ -80,24 +94,24 @@ main()
 	fi
 
 	# run command
-	. $SLURMBANK_DIR/sbank-$SUBCOMMAND
+	. "$SLURMBANK_DIR/sbank-$SUBCOMMAND"
 	FLAGS_PARENT="sbank $SUBCOMMAND"
 
 	# test if the first argument is a flag (i.e. starts with '-')
 	# in that case, we interpret this arg as a flag for the default
 	# command
 	SUBACTION="default"
-	if [ "$1" != "" ] && ! echo "$1" | grep -q "^-"; then
+	if [ $# -gt 0 ] && [ "$1" != "" ] && [[ "$1" != -* ]]; then
 		SUBACTION="$1"; shift
 	fi
-	if ! type "cmd_$SUBACTION" >/dev/null 2>&1; then
+	if ! declare -F "cmd_$SUBACTION" >/dev/null 2>&1; then
 		warn "Unknown subcommand: '$SUBACTION'"
 		usage
 		exit 1
 	fi
 
 	# run the specified action
-	cmd_$SUBACTION "$@"
+	"cmd_$SUBACTION" "$@"
 }
 
 main "$@"

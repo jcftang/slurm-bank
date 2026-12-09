@@ -27,17 +27,17 @@ cmd_list()
 	debug "define some variables"
 	DEFINE_boolean 'all' false 'show all clusters' 'a'
 
-	FLAGS_PARENT="sbank cluster"
+	FLAGS_PARENT="sbank cluster list"
 
 	# parse the command line
 	debug "parse command line"
 	parse_args "$@"
 
-	if [ ${FLAGS_all} -eq ${FLAGS_TRUE} ];
+	if [ "${FLAGS_all}" -eq "${FLAGS_TRUE}" ];
 	then
-		$SACCTMGR_BIN -n list cluster format=cluster%30 | sed -e 's/^ *//g;s/ *$//g'
+		"$SACCTMGR_BIN" -n list cluster format=cluster%30 | sed -e 's/^ *//g;s/ *$//g'
 	else
-		$SCONTROL_BIN show config | grep -i clustername | awk -F'=' '{print $2}' | sed -e 's/^ *//g;s/ *$//g'
+		"$SCONTROL_BIN" show config | grep -i clustername | awk -F'=' '{print $2}' | sed -e 's/^ *//g;s/ *$//g'
 	fi
 }
 
@@ -54,9 +54,11 @@ cmd_create()
 	parse_args "$@"
 
 	debug "check if cluster is specified"
-	[ ${FLAGS_cluster} = 'null' ] && die "${FLAGS_cluster}" "is not an cluster, no cluster specified"
+	if [ -z "${FLAGS_cluster}" ] || [ "${FLAGS_cluster}" = 'null' ]; then
+		die "${FLAGS_cluster}" "is not a cluster, no cluster specified"
+	fi
 
-	$SACCTMGR -i create cluster ${FLAGS_cluster}
+	$SACCTMGR -i create cluster "${FLAGS_cluster}"
 }
 
 cmd_delete()
@@ -65,25 +67,30 @@ cmd_delete()
 	debug "define some variables"
 	DEFINE_string 'cluster' 'null' 'specify a cluster' 'c'
 
-	FLAGS_PARENT="sbank cluster create"
+	FLAGS_PARENT="sbank cluster delete"
 
 	# parse the command line
 	debug "parse command line"
 	parse_args "$@"
 
 	debug "check if cluster is specified"
-	[ ${FLAGS_cluster} = 'null' ] && die "${FLAGS_cluster}" "is not an cluster, no cluster specified"
+	if [ -z "${FLAGS_cluster}" ] || [ "${FLAGS_cluster}" = 'null' ]; then
+		die "${FLAGS_cluster}" "is not a cluster, no cluster specified"
+	fi
 
-	$SACCTMGR -i delete cluster ${FLAGS_cluster}
+	$SACCTMGR -i delete cluster "${FLAGS_cluster}"
 }
 
 cmd_cpupernode() {
 	local cpus
+	local sinfo_out
+	local sort_opts
+	local -a sinfo_opts=()
 
 	# define some variables
 	debug "define some variables"
 	DEFINE_boolean 'min' false 'return lowest value of cpu per node' 'm'
-	DEFINE_string 'cluster' 'null' 'specify a cluster' 'c'
+	DEFINE_string 'cluster' '' 'specify a cluster' 'c'
 
 	FLAGS_PARENT="sbank cluster cpupernode"
 
@@ -92,23 +99,32 @@ cmd_cpupernode() {
 	parse_args "$@"
 
 	debug "check if cluster is specified"
-	if [ ${FLAGS_cluster} != 'null' ]
+	if [ -n "${FLAGS_cluster}" ] && [ "${FLAGS_cluster}" != 'null' ]
 	then
-		FLAGS_cluster="-M${FLAGS_cluster}"
+		sinfo_opts=(-M"${FLAGS_cluster}")
 	fi
 
-	if [ ${FLAGS_min} -eq ${FLAGS_TRUE} ];
+	if [ "${FLAGS_min}" -eq "${FLAGS_TRUE}" ];
 	then
-		opts="-n"
+		sort_opts="-n"
 	else
-		opts="-nr"
+		sort_opts="-nr"
 	fi
-	cpus=$( $SINFO_BIN -h --format "%c %P" "${FLAGS_cluster}" | grep -v ^CLUSTER | sort $opts | head -1 | awk '{print $1}' )
-	# should probably test to see if this is an integer number or not
-	echo $cpus
+
+	if ! sinfo_out=$("$SINFO_BIN" -h --format "%c %P" ${sinfo_opts[@]+"${sinfo_opts[@]}"}); then
+		die "failed to query sinfo for CPUs per node"
+	fi
+
+	cpus=$(printf '%s\n' "${sinfo_out}" | grep -v '^CLUSTER' | awk 'NF > 0 {sub(/\+$/, "", $1); if ($1 ~ /^[0-9]+$/) print $1}' | sort ${sort_opts} | head -n 1)
+	if ! [[ "${cpus}" =~ ^[0-9]+$ ]]; then
+		die "unable to determine integer CPUs per node from sinfo output: ${cpus}"
+	fi
+	echo "${cpus}"
 }
 
 cmd_cpuhrs() {
+	local cluster
+
 	# define some variables
 	debug "define some variables"
 	DEFINE_string 'cluster' '' 'specify a cluster' 'c'
@@ -120,16 +136,17 @@ cmd_cpuhrs() {
 	parse_args "$@"
 
 	debug "check if cluster is specified"
-	if [ "${FLAGS_cluster}" != "" ]
+	if [ -n "${FLAGS_cluster}" ]
 	then
-		FLAGS_cluster="-M ${FLAGS_cluster}"
+		cluster="${FLAGS_cluster}"
 	else
-		FLAGS_cluster="-M $($SLURMBANK_DIR/sbank cluster list)"
+		cluster=$("$SLURMBANK_DIR/sbank" cluster list | sed -e 's/^[[:space:]]*//;s/[[:space:]]*$//')
 	fi
+	[ -z "${cluster}" ] && die "no cluster specified, and unable to determine local cluster"
 
 	for i in year month week day
 	do
-		$SLURMBANK_DIR/_sbank-common-cpu_hrs.pl -t hours -i $i ${FLAGS_cluster}
+		"$SLURMBANK_DIR/_sbank-common-cpu_hrs.pl" -t hours -i "$i" -M "$cluster"
 	done
 }
 

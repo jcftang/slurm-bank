@@ -28,7 +28,6 @@ usage()
 	echo "options for 'estimatescript'"
 	echo "        -s specify sbatch script name"
 	echo "        -v verbose output"
-	echo "        -t specify total time in hours"
 	echo
 	echo "notes: for 'sbank time calc' TIME can be one of the following"
 	echo "       formats (integer values only):"
@@ -68,10 +67,10 @@ cmd_calc()
 	parse_args "$@"
 
 	debug "check if time is specified"
-	if [ "${FLAGS_time}" = "" ]
+	if [ -z "${FLAGS_time}" ]
 	then
 		usage
-		die "${FLAGS_time}" "no time specified"
+		die "no time specified"
 	fi
 
 	debug "'${FLAGS_time}' is the time string to be parsed"
@@ -129,20 +128,21 @@ cmd_calc()
 		mins=$FLAGS_time
 	else
 		usage
+		die "invalid time format: ${FLAGS_time}"
 	fi
 
 
 	# now do the cals
 
 	# call 'bc' because bash doesn't do floating point!
-	float=$(echo "scale=2; ($days*86400 + $hours*3600 + $mins*60 + $secs) / 3600" | bc)
+	float=$(echo "scale=2; ($days*86400 + $hours*3600 + $mins*60 + $secs) / 3600" | LC_ALL=C bc)
 	# and call printf because bc doesn't round numbers!
 	debug "rounded to the nearest hour:"
-	wallhours=$(printf "%.0f\n" $float)
+	wallhours=$(LC_ALL=C; printf "%.0f\n" "$float")
 
 	# final check - if it has been rounded down to 0 wall hours, make it 1 (this is only
 	# an estimate anyway
-	if [[ $wallhours -eq "0" ]]
+	if [ "$wallhours" -eq "0" ]
 	then
 		debug "rounding up from 0 hours to 1 hour"
 		echo "1"
@@ -155,8 +155,8 @@ cmd_estimate()
 {
 	# define some variables
 	debug "define some variables"
-	DEFINE_integer 'ntasks' '' 'specify a total number of tasks, conflicts with nodes' 'n'
-	DEFINE_integer 'nodes' '' 'specify a total number of nodes, conflicts with ntasks' 'N'
+	DEFINE_integer 'ntasks' '0' 'specify a total number of tasks, conflicts with nodes' 'n'
+	DEFINE_integer 'nodes' '0' 'specify a total number of nodes, conflicts with ntasks' 'N'
 	DEFINE_integer 'cores' '0' 'specify a total number of cores per node' 'c'
 	DEFINE_integer 'time' '0' 'specify a total hours (Walltime)' 't'
 
@@ -174,103 +174,152 @@ cmd_estimate()
 	debug "cores=${FLAGS_cores} "
 	debug "time=${FLAGS_time} "
 
-	if [ -z "${FLAGS_nodes}" ] && [ -z "${FLAGS_ntasks}" ];
+	[ "${FLAGS_ntasks}" -lt 0 ] && die "ntasks must be greater than 0"
+	[ "${FLAGS_nodes}" -lt 0 ] && die "nodes must be greater than 0"
+	[ "${FLAGS_cores}" -lt 0 ] && die "cores must be greater than 0"
+
+	if [ "${FLAGS_nodes}" -le 0 ] && [ "${FLAGS_ntasks}" -le 0 ];
 	then
 		die "Please specify either --nodes or --ntasks"
 	fi
 
-	[ "${FLAGS_time}" -le "0" ] && die "time must be greater than 0"
-
-	if [  -n "${FLAGS_ntasks}" ];
+	if [ "${FLAGS_nodes}" -gt 0 ] && [ "${FLAGS_ntasks}" -gt 0 ];
 	then
-		[ "${FLAGS_ntasks}" -le "0" ] && die "ntasks must be greater than 0"
-		printf "$(( ${FLAGS_ntasks} * ${FLAGS_time} ))\n"
-	else
-		[ "${FLAGS_nodes}" -le "0" ] && die "nodes must be greater than 0"
-		if [ "${FLAGS_cores}" -le "0" ]
+		die "Cannot specify both --nodes and --ntasks"
+	fi
+
+	[ "${FLAGS_time}" -le 0 ] && die "time must be greater than 0"
+
+	if [ "${FLAGS_ntasks}" -gt 0 ];
+	then
+		if [ "${FLAGS_cores}" -gt 0 ];
 		then
-			FLAGS_cores=$($SLURMBANK_DIR/sbank cluster cpupernode)
-			warn "no cores-per-node specified - estimating $cpus"
+			printf '%d\n' "$(( FLAGS_ntasks * FLAGS_cores * FLAGS_time ))"
+		else
+			printf '%d\n' "$(( FLAGS_ntasks * FLAGS_time ))"
 		fi
-		printf "$(( ${FLAGS_nodes} * ${FLAGS_cores} * ${FLAGS_time} ))\n"
+	else
+		if [ "${FLAGS_cores}" -le 0 ]
+		then
+			if ! FLAGS_cores=$("$SLURMBANK_DIR/sbank" cluster cpupernode); then
+				die "failed to determine cores per node"
+			fi
+			warn "no cores-per-node specified - estimating ${FLAGS_cores}"
+		fi
+		printf '%d\n' "$(( FLAGS_nodes * FLAGS_cores * FLAGS_time ))"
 	fi
 }
 
 cmd_estimatescript()
 {
-	local walltime
-	local wall_hours
-	local cpu_hours
-	local tasks
-	local cpus
-	local nodes
-	local acc
-	local arg
-	local line
+	local walltime=""
+	local wall_hours=""
+	local cpu_hours=""
+	local tasks=""
+	local cpus=""
+	local nodes=""
+	local flag=""
+	local arg=""
+	local line=""
+	local sbatch_line=""
 
 	# define some variables
 	debug "define some variables"
 	DEFINE_string 'scriptname' '' 'specify a slurm job script' 's'
 	DEFINE_boolean 'verbose' false 'verbose output' 'v'
 
-	FLAGS_PARENT="sbank balance estimatescript"
+	FLAGS_PARENT="sbank time estimatescript"
 
 	# parse the command line
 	debug "parse command line"
 	parse_args "$@"
 
-	[ "${FLAGS_scriptname}" = "" ]  && die "must specify job script name"
+	[ -z "${FLAGS_scriptname}" ]  && die "must specify job script name"
 
 	[ ! -f "${FLAGS_scriptname}" ]  && die "no such file: ${FLAGS_scriptname}"
 	[ ! -r "${FLAGS_scriptname}" ]  && die "unable to read: ${FLAGS_scriptname}"
 
-
 	# use the filename at the end to avoid starting a subshell and losing the variables
-	while read line
+	while IFS= read -r line || [ -n "$line" ]
 	do
-		if [[ "${line}" =~ ^#SBATCH[[:space:]]-([[:alpha:]])[[:space:]]*(.*) ]]
+		line=${line%$'\r'}
+		if [[ "${line}" =~ ^#SBATCH[[:space:]]+(.*) ]]
 		then
-			flag=${BASH_REMATCH[1]}
-			arg=${BASH_REMATCH[2]}
+			sbatch_line="${BASH_REMATCH[1]}"
+			sbatch_line="${sbatch_line%%#*}"
+			sbatch_line="${sbatch_line#"${sbatch_line%%[![:space:]]*}"}"
+			sbatch_line="${sbatch_line%"${sbatch_line##*[![:space:]]}"}"
 
-			case "${flag}" in
-				t)
-				       walltime=$arg ;;
-				n)
-				       tasks=$arg ;;
-				c)
-				       cpus=$arg ;;
-				N)
-				       nodes=$arg ;;
-			esac
+			if [[ "${sbatch_line}" =~ ^--([a-z-]+)(=|[[:space:]]+)([^[:space:]]+) ]]
+			then
+				flag="${BASH_REMATCH[1]}"
+				arg="${BASH_REMATCH[3]}"
+				arg="${arg#\"}" ; arg="${arg%\"}"
+				arg="${arg#\'}" ; arg="${arg%\'}"
+				case "${flag}" in
+					time)          walltime="$arg" ;;
+					ntasks)        tasks="$arg" ;;
+					cpus-per-task) cpus="$arg" ;;
+					nodes)         nodes="$arg" ;;
+				esac
+			elif [[ "${sbatch_line}" =~ ^-([[:alpha:]])[[:space:]]*([^[:space:]]+) ]]
+			then
+				flag="${BASH_REMATCH[1]}"
+				arg="${BASH_REMATCH[2]}"
+				arg="${arg#\"}" ; arg="${arg%\"}"
+				arg="${arg#\'}" ; arg="${arg%\'}"
+				case "${flag}" in
+					t) walltime="$arg" ;;
+					n) tasks="$arg" ;;
+					c) cpus="$arg" ;;
+					N) nodes="$arg" ;;
+				esac
+			fi
+		elif [[ "${line}" =~ ^[[:space:]]*(#|$) ]]
+		then
+			continue
+		else
+			break
 		fi
-
 	done < "${FLAGS_scriptname}"
 
 	[ -z "$walltime" ] && die "no time parameter set in the script"
-	[ -z "$tasks" -a -z "$nodes" ] && die "at least one of tasks (-n) or nodes (-N) must be set in the script"
+	[ -z "$tasks" ] && [ -z "$nodes" ] && die "at least one of tasks (-n) or nodes (-N) must be set in the script"
 
-
-	wall_hours=$($SLURMBANK_DIR/sbank time calc -t $walltime)
+	if ! wall_hours=$("$SLURMBANK_DIR/sbank" time calc -t "$walltime"); then
+		die "failed to calculate walltime from '$walltime'"
+	fi
 
 	if [ -n "$tasks" ]
 	then
-		cpu_hours=$($SLURMBANK_DIR/sbank time estimate -n $tasks -t $wall_hours)
-	elif [ -n "$nodes" ]
-	then
+		if [ -n "$cpus" ]
+		then
+			if ! cpu_hours=$("$SLURMBANK_DIR/sbank" time estimate -n "$tasks" -c "$cpus" -t "$wall_hours"); then
+				die "failed to estimate cpu hours"
+			fi
+		else
+			if ! cpu_hours=$("$SLURMBANK_DIR/sbank" time estimate -n "$tasks" -t "$wall_hours"); then
+				die "failed to estimate cpu hours"
+			fi
+		fi
+	else
 		if [ -z "$cpus" ]
 		then
-			cpus=$($SLURMBANK_DIR/sbank cluster cpupernode)
+			if ! cpus=$("$SLURMBANK_DIR/sbank" cluster cpupernode); then
+				die "failed to determine cores per node"
+			fi
 			warn "no cores-per-node specified - estimating $cpus"
 		fi
-		cpu_hours=$($SLURMBANK_DIR/sbank time estimate -N $nodes -c $cpus -t $wall_hours)
+		if ! cpu_hours=$("$SLURMBANK_DIR/sbank" time estimate -N "$nodes" -c "$cpus" -t "$wall_hours"); then
+			die "failed to estimate cpu hours"
+		fi
 	fi
 
-	if [ ${FLAGS_verbose} -eq ${FLAGS_TRUE} ]
+	if [ "${FLAGS_verbose}" -eq "${FLAGS_TRUE}" ]
 	then
-		printf "Requested hours = %'d\n" ${cpu_hours}
+		printf "Requested hours = %'d\n" "${cpu_hours}"
 	else
-		printf "%d\n" ${cpu_hours}
+		printf "%d\n" "${cpu_hours}"
 	fi
 }
 

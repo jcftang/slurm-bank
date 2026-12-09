@@ -1,56 +1,59 @@
 _sbank()
 {
-	local cur prev opts base;
-	cur="${COMP_WORDS[COMP_CWORD]}";
-	prev="${COMP_WORDS[COMP_CWORD-1]}";
+	local cur prev opts subopts
+	cur="${COMP_WORDS[COMP_CWORD]}"
+	prev="${COMP_WORDS[COMP_CWORD-1]}"
 
-	COMPREPLY=();
+	COMPREPLY=()
 
 	# generic list of commands
-	opts=$(sbank | egrep 'usage:|or:' | awk '{print $3}');
+	opts=$(sbank 2>/dev/null | grep -E 'usage:|or:' | awk '{print $3}')
 
 	case "${prev}" in
 		balance)
-			local subopts=$(sbank balance | egrep 'usage:|or:' | awk '{print $4}');
-			COMPREPLY=( $(compgen -W "${subopts}" -- ${cur}) )
+			subopts=$(sbank balance 2>/dev/null | grep -E 'usage:|or:' | awk '{print $4}')
+			COMPREPLY=( $(compgen -W "${subopts}" -- "${cur}") )
 			return 0
 			;;
 		project)
-			local subopts=$(sbank project | egrep 'usage:|or:' | awk '{print $4}')
-			COMPREPLY=( $(compgen -W "${subopts}" -- ${cur}) )
+			subopts=$(sbank project 2>/dev/null | grep -E 'usage:|or:' | awk '{print $4}')
+			COMPREPLY=( $(compgen -W "${subopts}" -- "${cur}") )
 			return 0
 			;;
 		user)
-			local subopts=$(sbank user | egrep 'usage:|or:' | awk '{print $4}')
-			COMPREPLY=( $(compgen -W "${subopts}" -- ${cur}) )
+			subopts=$(sbank user 2>/dev/null | grep -E 'usage:|or:' | awk '{print $4}')
+			COMPREPLY=( $(compgen -W "${subopts}" -- "${cur}") )
 			return 0
 			;;
 		time)
-			local subopts=$(sbank time | egrep 'usage:|or:' | awk '{print $4}')
-			COMPREPLY=( $(compgen -W "${subopts}" -- ${cur}) )
-			return 0
-			;;
-		submit)
-			local subopts=$(sbank submit | egrep 'usage:|or:' | awk '{print $4}')
-			COMPREPLY=( $(compgen -W "${subopts}" -- ${cur}) )
+			subopts=$(sbank time 2>/dev/null | grep -E 'usage:|or:' | awk '{print $4}')
+			COMPREPLY=( $(compgen -W "${subopts}" -- "${cur}") )
 			return 0
 			;;
 		cluster)
-			local subopts=$(sbank cluster | egrep 'usage:|or:' | awk '{print $4}')
-			COMPREPLY=( $(compgen -W "${subopts}" -- ${cur}) )
+			subopts=$(sbank cluster 2>/dev/null | grep -E 'usage:|or:' | awk '{print $4}')
+			COMPREPLY=( $(compgen -W "${subopts}" -- "${cur}") )
 			return 0
 			;;
 		refund)
-			local subopts=$(sbank refund | egrep 'usage:|or:' | awk '{print $4}')
-			COMPREPLY=( $(compgen -W "${subopts}" -- ${cur}) )
+			subopts=$(sbank refund 2>/dev/null | grep -E 'usage:|or:' | awk '{print $4}')
+			COMPREPLY=( $(compgen -W "${subopts}" -- "${cur}") )
+			return 0
+			;;
+		submit)
+			COMPREPLY=( $(compgen -f -- "${cur}") )
+			return 0
+			;;
+		deposit|deduct|version)
+			COMPREPLY=()
 			return 0
 			;;
 	esac
 
-	if [ $COMP_CWORD -eq 1 ]; then
-		COMPREPLY=( $( compgen -W "${opts}" -- ${cur} ) );
+	if [ "$COMP_CWORD" -eq 1 ]; then
+		COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
 	fi
 	return 0
 }
 
-complete -F _sbank sbank  2>/dev/null || complete -o default -o nospace -F _sbank sbank
+complete -F _sbank sbank 2>/dev/null || complete -o default -o nospace -F _sbank sbank
