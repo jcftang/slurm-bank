@@ -23,7 +23,6 @@ cmd_default()
 
 cmd_deposit()
 {
-	local EXPECTED_STATE
 	local EXPECTED_LIMIT
 	local NEW_LIMIT
 	local MINUTES
@@ -41,6 +40,8 @@ cmd_deposit()
 
 	[ "${FLAGS_cluster}" = 'null' ] && die "${FLAGS_cluster}" "is not a cluster, no cluster specified"
 	[ "${FLAGS_account}" = 'null' ] && die "${FLAGS_account}" "is not an account, no account specified"
+	sbank_validate_identifier "${FLAGS_cluster}" "cluster"
+	sbank_validate_identifier "${FLAGS_account}" "account"
 
 	case "${FLAGS_tres}" in
 		cpu|gres/gpu)
@@ -76,9 +77,9 @@ cmd_deposit()
 		sbank_verify_cpu_limit_unchanged "${EXPECTED_LIMIT}"
 
 		debug "Updating CPU account limit: ${EXPECTED_LIMIT} + ${MINUTES} = ${NEW_LIMIT} minutes"
-		$SACCTMGR -i modify account "account=${FLAGS_account}" \
+		$SACCTMGR -i modify account "account=${SBANK_ACCOUNT_NAME}" \
 			set "GrpCPUMins=${NEW_LIMIT}" where "cluster=${FLAGS_cluster}" ||
-			die "failed to update CPU limit for account ${FLAGS_account}"
+			die "failed to update CPU limit for account ${SBANK_ACCOUNT_NAME}"
 		sbank_verify_cpu_limit_written "${NEW_LIMIT}"
 	else
 		sbank_require_non_root_gpu_account
@@ -86,15 +87,14 @@ cmd_deposit()
 		sbank_require_gpu_enforcement
 		sbank_read_gpu_share_state
 
-		EXPECTED_STATE=${SBANK_GPU_LIMIT_STATE}
-		EXPECTED_LIMIT=${SBANK_GPU_LIMIT}
-		if [ "${EXPECTED_STATE}" = "set" ]; then
+		if [ "${SBANK_GPU_LIMIT_STATE}" = "set" ]; then
+			EXPECTED_LIMIT=${SBANK_GPU_LIMIT}
 			# A deposit increases the existing finite allocation. If the account is
 			# already overdrawn, the deposit first reduces that deficit, which is
 			# the normal arithmetic of adding credit to a negative balance.
 			sbank_safe_add "${EXPECTED_LIMIT}" "${MINUTES}"
 			NEW_LIMIT=${SBANK_RESULT}
-			sbank_verify_gpu_limit_unchanged "${EXPECTED_STATE}" "${EXPECTED_LIMIT}"
+			sbank_verify_gpu_limit_unchanged "${EXPECTED_LIMIT}"
 		else
 			# Unset means unlimited, not zero. Refresh the live state immediately
 			# before initialization so work that started during this command is
@@ -107,9 +107,9 @@ cmd_deposit()
 			NEW_LIMIT=${SBANK_RESULT}
 		fi
 		debug "Updating gres/gpu allocation to ${NEW_LIMIT} GPU-minutes"
-		$SACCTMGR -i modify account "account=${FLAGS_account}" \
+		$SACCTMGR -i modify account "account=${SBANK_ACCOUNT_NAME}" \
 			set "GrpTRESMins=gres/gpu=${NEW_LIMIT}" where "cluster=${FLAGS_cluster}" ||
-			die "failed to update gres/gpu limit for account ${FLAGS_account}"
+			die "failed to update gres/gpu limit for account ${SBANK_ACCOUNT_NAME}"
 		sbank_verify_gpu_limit_written "${NEW_LIMIT}"
 	fi
 }

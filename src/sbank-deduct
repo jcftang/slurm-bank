@@ -41,6 +41,8 @@ cmd_deduct()
 
 	[ "${FLAGS_cluster}" = 'null' ] && die "${FLAGS_cluster}" "is not a cluster, no cluster specified"
 	[ "${FLAGS_account}" = 'null' ] && die "${FLAGS_account}" "is not an account, no account specified"
+	sbank_validate_identifier "${FLAGS_cluster}" "cluster"
+	sbank_validate_identifier "${FLAGS_account}" "account"
 
 	case "${FLAGS_tres}" in
 		cpu|gres/gpu)
@@ -67,9 +69,9 @@ cmd_deduct()
 		NEW_LIMIT=$((EXPECTED_LIMIT - MINUTES))
 		sbank_verify_cpu_limit_unchanged "${EXPECTED_LIMIT}"
 		debug "Updating CPU account limit: ${EXPECTED_LIMIT} - ${MINUTES} = ${NEW_LIMIT} minutes"
-		$SACCTMGR -i modify account "account=${FLAGS_account}" \
+		$SACCTMGR -i modify account "account=${SBANK_ACCOUNT_NAME}" \
 			set "GrpCPUMins=${NEW_LIMIT}" where "cluster=${FLAGS_cluster}" ||
-			die "failed to update CPU limit for account ${FLAGS_account}"
+			die "failed to update CPU limit for account ${SBANK_ACCOUNT_NAME}"
 		sbank_verify_cpu_limit_written "${NEW_LIMIT}"
 	else
 		sbank_require_non_root_gpu_account
@@ -94,8 +96,10 @@ cmd_deduct()
 		# This catches jobs that started after the first balance check.
 		sbank_read_account_record
 		sbank_read_gpu_share_state
-		[ "${SBANK_GPU_LIMIT_STATE}" = "set" ] && [ "${SBANK_GPU_LIMIT}" = "${EXPECTED_LIMIT}" ] ||
-			die "gres/gpu limit changed concurrently; no deduction was made"
+		[ "${SBANK_GPU_LIMIT_STATE}" = "set" ] ||
+			die "gres/gpu limit became unset concurrently; no deduction was made"
+		[ "${SBANK_GPU_LIMIT}" = "${EXPECTED_LIMIT}" ] ||
+			die "gres/gpu limit changed concurrently (${SBANK_GPU_LIMIT}, expected ${EXPECTED_LIMIT}); no deduction was made"
 		if [ "${EXPECTED_LIMIT}" -le "${SBANK_GPU_COMMITTED}" ]; then
 			WITHDRAWABLE=0
 		else
@@ -106,9 +110,9 @@ cmd_deduct()
 
 		NEW_LIMIT=$((EXPECTED_LIMIT - MINUTES))
 		debug "Updating gres/gpu allocation: ${EXPECTED_LIMIT} - ${MINUTES} = ${NEW_LIMIT} GPU-minutes"
-		$SACCTMGR -i modify account "account=${FLAGS_account}" \
+		$SACCTMGR -i modify account "account=${SBANK_ACCOUNT_NAME}" \
 			set "GrpTRESMins=gres/gpu=${NEW_LIMIT}" where "cluster=${FLAGS_cluster}" ||
-			die "failed to update gres/gpu limit for account ${FLAGS_account}"
+			die "failed to update gres/gpu limit for account ${SBANK_ACCOUNT_NAME}"
 		sbank_verify_gpu_limit_written "${NEW_LIMIT}"
 	fi
 }

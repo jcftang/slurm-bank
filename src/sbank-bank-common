@@ -7,6 +7,27 @@ SSHARE_BIN=${SSHARE_BIN:-sshare}
 SCONTROL_BIN=${SCONTROL_BIN:-scontrol}
 FLOCK_BIN=${FLOCK_BIN:-flock}
 
+sbank_validate_identifier()
+{
+	local VALUE="$1"
+	local LABEL="$2"
+
+	[ -n "${VALUE}" ] ||
+		die "${LABEL} must not be empty"
+
+	case "${VALUE}" in
+		*,*)
+			die "${LABEL} '${VALUE}' must be a single name without commas"
+			;;
+		*[[:space:]]*)
+			die "${LABEL} '${VALUE}' must not contain whitespace"
+			;;
+		*=*|*\|*)
+			die "${LABEL} '${VALUE}' contains unsupported characters"
+			;;
+	esac
+}
+
 sbank_decimal_leq()
 {
 	local LEFT="$1"
@@ -151,6 +172,8 @@ sbank_read_account_record()
 		SBANK_PARENT_NAME SBANK_ASSOC_ID SBANK_CPU_FIELD SBANK_TRES_FIELD <<EOF_ACCOUNT
 ${LINE}
 EOF_ACCOUNT
+	[ -n "${SBANK_ACCOUNT_NAME}" ] ||
+		die "unexpected empty account name in association record for ${FLAGS_account} on ${FLAGS_cluster}"
 	sbank_validate_uint "${SBANK_ASSOC_ID}" "account association ID"
 	SBANK_ASSOC_ID=${SBANK_UINT}
 }
@@ -331,6 +354,7 @@ EOF_SHARE
 sbank_acquire_lock()
 {
 	local LOCK_DIR=${SLURMBANK_LOCK_DIR:-/var/lock/slurm-bank}
+	local LOCK_IDENTITY
 	local KEY
 	local SUM
 
@@ -344,8 +368,9 @@ sbank_acquire_lock()
 	[ -w "${LOCK_DIR}" ] ||
 		die "lock directory ${LOCK_DIR} is not writable; set SLURMBANK_LOCK_DIR to a writable shared directory"
 
-	KEY=$(printf '%s' "${FLAGS_cluster}|${FLAGS_account}" | tr -c 'A-Za-z0-9_.-' '_' | cut -c1-120)
-	SUM=$(printf '%s' "${FLAGS_cluster}|${FLAGS_account}" | cksum | awk '{print $1}')
+	LOCK_IDENTITY=$(printf '%s' "${FLAGS_cluster}|${FLAGS_account}" | LC_ALL=C tr '[:upper:]' '[:lower:]')
+	KEY=$(printf '%s' "${LOCK_IDENTITY}" | LC_ALL=C tr -c 'a-z0-9_.-' '_' | cut -c1-120)
+	SUM=$(printf '%s' "${LOCK_IDENTITY}" | cksum | awk '{print $1}')
 	SBANK_LOCK_FILE="${LOCK_DIR}/sbank.${KEY}.${SUM}.lock"
 
 	exec 9>"${SBANK_LOCK_FILE}" || die "unable to open lock ${SBANK_LOCK_FILE}"
@@ -355,19 +380,16 @@ sbank_acquire_lock()
 
 sbank_verify_gpu_limit_unchanged()
 {
-	local EXPECTED_STATE="$1"
-	local EXPECTED_VALUE="$2"
+	local EXPECTED_VALUE="$1"
 
 	sbank_read_account_record
 	sbank_extract_tres "${SBANK_TRES_FIELD}" 'gres/gpu'
 	[ "${SBANK_TRES_VALUE}" = "-1" ] && SBANK_TRES_STATE=unset && SBANK_TRES_VALUE=
-	[ "${SBANK_TRES_STATE}" = "${EXPECTED_STATE}" ] ||
-		die "gres/gpu limit changed concurrently; no update was made"
-	if [ "${EXPECTED_STATE}" = "set" ]; then
-		sbank_validate_uint "${SBANK_TRES_VALUE}" "current gres/gpu limit"
-		[ "${SBANK_UINT}" = "${EXPECTED_VALUE}" ] ||
-			die "gres/gpu limit changed concurrently; no update was made"
-	fi
+	[ "${SBANK_TRES_STATE}" = "set" ] ||
+		die "gres/gpu limit became unset concurrently; no update was made"
+	sbank_validate_uint "${SBANK_TRES_VALUE}" "current gres/gpu limit"
+	[ "${SBANK_UINT}" = "${EXPECTED_VALUE}" ] ||
+		die "gres/gpu limit changed concurrently (${SBANK_UINT}, expected ${EXPECTED_VALUE}); no update was made"
 }
 
 sbank_verify_gpu_limit_written()
@@ -376,6 +398,7 @@ sbank_verify_gpu_limit_written()
 
 	sbank_read_account_record
 	sbank_extract_tres "${SBANK_TRES_FIELD}" 'gres/gpu'
+	[ "${SBANK_TRES_VALUE}" = "-1" ] && SBANK_TRES_STATE=unset && SBANK_TRES_VALUE=
 	[ "${SBANK_TRES_STATE}" = "set" ] ||
 		die "gres/gpu update returned success but the limit is now unset"
 	sbank_validate_uint "${SBANK_TRES_VALUE}" "updated gres/gpu limit"
@@ -406,8 +429,10 @@ sbank_verify_cpu_limit_unchanged()
 
 	sbank_read_account_record
 	sbank_parse_cpu_limit "${SBANK_CPU_FIELD}"
-	[ "${SBANK_CPU_LIMIT_STATE}" = "set" ] && [ "${SBANK_CPU_LIMIT}" = "${EXPECTED}" ] ||
-		die "CPU limit changed concurrently; no update was made"
+	[ "${SBANK_CPU_LIMIT_STATE}" = "set" ] ||
+		die "CPU limit became unset concurrently; no update was made"
+	[ "${SBANK_CPU_LIMIT}" = "${EXPECTED}" ] ||
+		die "CPU limit changed concurrently (${SBANK_CPU_LIMIT}, expected ${EXPECTED}); no update was made"
 }
 
 sbank_verify_cpu_limit_written()
@@ -416,6 +441,8 @@ sbank_verify_cpu_limit_written()
 
 	sbank_read_account_record
 	sbank_parse_cpu_limit "${SBANK_CPU_FIELD}"
-	[ "${SBANK_CPU_LIMIT_STATE}" = "set" ] && [ "${SBANK_CPU_LIMIT}" = "${EXPECTED}" ] ||
-		die "CPU update returned success but read-back did not match ${EXPECTED}"
+	[ "${SBANK_CPU_LIMIT_STATE}" = "set" ] ||
+		die "CPU update returned success but the limit is now unset"
+	[ "${SBANK_CPU_LIMIT}" = "${EXPECTED}" ] ||
+		die "CPU update returned success but read-back was ${SBANK_CPU_LIMIT}, expected ${EXPECTED}"
 }
