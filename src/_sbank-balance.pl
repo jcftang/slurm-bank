@@ -1,15 +1,15 @@
 #!/usr/bin/perl -w
 
 # Emulate Gold's 'mybalance' script for SLURM
-# 
+#
 # Assumes Enforced Limits, with GrpCPUMins set on Accounts (not users)
-# 
+#
 # Specifically, the following must be set in slurm.conf:
 #     AccountingStorageEnforce=limits or AccountingStorageEnforce=safe
-# 
+#
 # Note there is no longer a requirement to disable half-life decay, as in
 # previous versions.
-# 
+#
 # Requires 'sacctmgr' and 'sreport', and requires a SlurmDBD.
 #
 # The default reports scrape the usage data from local *_usage files (via
@@ -18,20 +18,20 @@
 #
 # The tool can also give a report of historical usage from the SlurmDBD (via
 # sreport); no limits or balance are reported in this case, just usage.
-# 
+#
 
 # TODO:
 # - re-write using SLURM-Perl API
 
 
 use strict;
+use warnings;
 use Getopt::Std;
 use POSIX qw(strftime);
 
 
 my %acc_limits = ();
 my %acc_usage = ();
-my %user_usage = ();
 my %user_usage_per_acc = ();
 my @my_accs = ();
 my $thisuser = (getpwuid($<))[0];	# who is running the script
@@ -40,17 +40,15 @@ my $showallaccs = 0;
 my $show_unformatted_balance = 0;
 my $clustername = "";
 my $accountname = "";
-my ($account, $user, $prev_acc);
 my $sreport_start = "";
 my $sreport_end   = "";
-my $SREPORT_START_OFFSET = 94608000;	# 3 * 365 days, in seconds
-my $SREPORT_END_OFFSET   = 172800;	# 2 days to avoid DST issues, in seconds
+my $SREPORT_END_OFFSET = 172800;	# 2 days to avoid DST issues, in seconds
 
 
 #####################################################################
 # subroutines
 #####################################################################
-sub usage() {
+sub usage {
 	print "Usage:\n";
 	print "$0 [-h] [-c clustername] [-b accountname] [-a accountname] [-A] [-u username] [-U] [-s yyyy-mm-dd]\n";
 	print "\t-h:\tshow this help message\n";
@@ -63,8 +61,47 @@ sub usage() {
 	die   "\t-s:\treport historical user/account usage from the DBD via 'sreport', starting from yyyy-mm-dd\n";
 }
 
+# validate a Slurm identifier (cluster, account, or username)
+sub validate_identifier {
+	my ($label, $value) = @_;
+
+	if (!defined($value) || $value !~ /^[A-Za-z0-9_][A-Za-z0-9_.@-]*$/) {
+		die "$0: invalid $label: '" . (defined($value) ? $value : "") . "'\n";
+	}
+
+	return $value;
+}
+
+# validate a comma-separated list of Slurm account names
+sub validate_account_list {
+	my ($value) = @_;
+
+	if (!defined($value) || $value !~ /^[A-Za-z0-9_][A-Za-z0-9_.@-]*(?:,[A-Za-z0-9_][A-Za-z0-9_.@-]*)*$/) {
+		die "$0: invalid account list: '" . (defined($value) ? $value : "") . "'\n";
+	}
+
+	return $value;
+}
+
+# close a child pipe and verify the child exited cleanly
+sub close_pipe {
+	my ($fh, $cmd) = @_;
+
+	if (!close($fh)) {
+		if ($!) {
+			die "$0: error closing $cmd pipe: $!\n";
+		}
+		my $rc  = $? >> 8;
+		my $sig = $? & 127;
+		if ($sig) {
+			die "$0: $cmd terminated by signal $sig\n";
+		}
+		die "$0: $cmd exited with status $rc\n";
+	}
+}
+
 # format minutes as hours, with thousands comma separator
-sub fmt_mins_as_hrs( $ ) {
+sub fmt_mins_as_hrs {
 	my $n = shift;
 
 	if ($n == 0) { return 0; } # nothing to do for 0 hours
@@ -73,20 +110,21 @@ sub fmt_mins_as_hrs( $ ) {
 }
 
 # add commas
-sub thous( $ ) {
+sub thous {
 	my $n = shift;
 	1 while ($n =~ s/^(-?\d+)(\d{3})/$1,$2/);
 	return $n;
 }
 
 # print headers for the output
-sub print_headers( $ ) {
+sub print_headers {
 	my $use_sreport = shift;
 
 	if ($use_sreport) {
 		printf "%s\n", "-"x70;
-		printf "User/Account Utilisation on $clustername $sreport_start - $sreport_end\n";
-		printf "Time reported in CPU Hours\n";
+		printf "User/Account Utilisation on %s %s - %s\n",
+			$clustername, $sreport_start, $sreport_end;
+		print "Time reported in CPU Hours\n";
 		printf "%s\n", "-"x70;
 		printf "%-10s %9s | %14s %9s\n",
 			"User", "Usage", "Account", "Usage";
@@ -101,37 +139,28 @@ sub print_headers( $ ) {
 }
 
 # print the formatted values
-sub print_values( $$$$$$ ) {
-	my $thisuser = shift;
-	my $user_usage = shift;
-	my $acc = shift;
-	my $acc_usage = shift;
-	my $acc_limit = shift;
-	my $use_sreport = shift;
+sub print_values {
+	my ($user_label, $user_usage, $acc, $acc_usage_mins, $acc_limit, $use_sreport) = @_;
 
 	if ($use_sreport) {
 		printf "%-10s %9s | %14s %9s\n",
-			$thisuser, fmt_mins_as_hrs($user_usage),
-			$acc, fmt_mins_as_hrs($acc_usage);
+			$user_label, fmt_mins_as_hrs($user_usage),
+			$acc, fmt_mins_as_hrs($acc_usage_mins);
 	} else {
 		printf "%-10s %9s | %14s %9s | %13s %9s\n",
-			$thisuser, fmt_mins_as_hrs($user_usage),
-			$acc, fmt_mins_as_hrs($acc_usage),
+			$user_label, fmt_mins_as_hrs($user_usage),
+			$acc, fmt_mins_as_hrs($acc_usage_mins),
 			fmt_mins_as_hrs($acc_limit),
-			($acc_limit == 0) ? "N/A" : fmt_mins_as_hrs($acc_limit - $acc_usage);
+			($acc_limit == 0) ? "N/A" : fmt_mins_as_hrs($acc_limit - $acc_usage_mins);
 	}
 }
 
 # print the formatted values
-sub print_results( $$$$ ) {
-	my $multiple_users = shift;
-	my $multiple_accs  = shift;
-	my $include_root   = shift;
-	my $use_sreport    = shift;
+sub print_results {
+	my ($multiple_users, $multiple_accs, $include_root, $use_sreport) = @_;
 
 	my @account_list = sort keys %user_usage_per_acc;
 	my $first_iter   = 1;
-	my $rawusage;
 
 	if ($include_root) {
 		# instead of a purely sorted list, show the 'ROOT' account first (assuming
@@ -142,15 +171,16 @@ sub print_results( $$$$ ) {
 		my $index = 0;
 		$index++ until ($index > $#account_list || $account_list[$index] eq $root_acc);
 
-		# remove that index from the array
-		splice(@account_list, $index, 1);
+		if ($index <= $#account_list) {
+			# remove that index from the array
+			splice(@account_list, $index, 1);
 
-		# and push 'ROOT' back as the first element
-		unshift(@account_list, $root_acc);
+			# and push 'ROOT' back as the first element
+			unshift(@account_list, $root_acc);
+		}
 	}
 
 	print_headers($use_sreport);
-	#printf "\n";
 
 	# now print the values, including those users with no usage
 	foreach my $account (@account_list) {
@@ -161,47 +191,33 @@ sub print_results( $$$$ ) {
 		}
 		$first_iter = 0;
 
+		# stop warnings if this account doesn't have any usage or limit
+		my $acc_u = exists($acc_usage{$account}) ? $acc_usage{$account} : 0;
+		my $acc_l = exists($acc_limits{$account}) ? $acc_limits{$account} : 0;
+
 		if (!$multiple_users) {
 			# only reporting for a single user
-
-			## stop warnings if this account doesn't have a limit
-			#if (! exists($acc_limits{$account})) {
-			#	$acc_limits{$account} = 0;
-			#}
-
-			# stop warnings if this account doesn't have any usage
-			if (! exists($acc_usage{$account})) {
-				$acc_usage{$account} = 0;
-			}
-
-			#print_values($thisuser, $user_usage{$account}, $account, $acc_usage{$account}, $acc_limits{$account});
-			print_values($thisuser, $user_usage_per_acc{$account}{$thisuser}, $account, $acc_usage{$account}, $acc_limits{$account}, $use_sreport);
+			my $user_u = defined($user_usage_per_acc{$account}{$thisuser})
+				? $user_usage_per_acc{$account}{$thisuser}
+				: 0;
+			print_values($thisuser, $user_u, $account, $acc_u, $acc_l, $use_sreport);
 
 		} else {
 			# else loop over the users
-
-			foreach my $user (sort keys %{ $user_usage_per_acc{$account} } ) {
+			foreach my $user (sort keys %{ $user_usage_per_acc{$account} }) {
 				# then each subsequent line is an individual user
 				# (already in alphabetical order)
 
-				$rawusage = $user_usage_per_acc{$account}{$user};
+				my $rawusage = defined($user_usage_per_acc{$account}{$user})
+					? $user_usage_per_acc{$account}{$user}
+					: 0;
 
 				# highlight current user
-				if ($multiple_users && $user eq $thisuser) {
-					$user = "$user *";
-				}
+				my $display_user = (defined($thisuser) && $user eq $thisuser)
+					? "$user *"
+					: $user;
 
-				## stop warnings if this account doesn't have a limit
-				#if (! exists($acc_limits{$account})) {
-				#	$acc_limits{$account} = 0;
-				#}
-
-				# stop warnings if this account doesn't have any usage
-				if (! exists($acc_usage{$account})) {
-					$acc_usage{$account} = 0;
-				}
-
-				print_values($user, sprintf("%.0f", $rawusage), $account, $acc_usage{$account}, $acc_limits{$account}, $use_sreport);
+				print_values($display_user, sprintf("%.0f", $rawusage), $account, $acc_u, $acc_l, $use_sreport);
 			}
 		}
 	}
@@ -209,43 +225,50 @@ sub print_results( $$$$ ) {
 
 # query sacctmgr to find the list of users and accounts
 # populates the global %user_usage_per_acc HashOfHash
-# if $populate_my_accs is not empty, also populate global @my_accs list
-sub query_users_and_accounts( $$$ ) {
-	my $account_param    = shift;
-	my $user_param       = shift;
-	my $populate_my_accs = shift;
+# if $populate_my_accs is true, also populate global @my_accs list
+sub query_users_and_accounts {
+	my ($account_param, $user_param, $populate_my_accs) = @_;
 
-	my $cluster_str = ($clustername ne "") ? "clusters=$clustername " : "";
-	my $query_str = "sacctmgr list accounts withassoc -np $cluster_str format=Account,User ";
+	my @cmd = (
+		'sacctmgr', 'list', 'accounts', 'withassoc', '-np',
+		"clusters=$clustername",
+		'format=Account,User',
+	);
 
 	if ($account_param) {
-		$query_str .= "accounts=$account_param ";
-	} elsif ($user_param) {
-		$query_str .= "users=$user_param ";
+		validate_identifier('account', $account_param);
+		push @cmd, "accounts=$account_param";
+	}
+	if ($user_param) {
+		validate_identifier('username', $user_param);
+		push @cmd, "users=$user_param";
 	}
 
 	# open the pipe and run the query
-	open (SACCTMGR, "$query_str |") or die "$0: Unable to run sacctmgr: $!\n";
+	open(my $sacctmgr, '-|', @cmd)
+		or die "$0: Unable to run sacctmgr: $!\n";
 
-	while (<SACCTMGR>) {
-		# only show outputs for accounts we're part of
+	while (<$sacctmgr>) {
+		# only show outputs for accounts with user associations
 		if (/^\s*([^|]+)\|([^|]+)\|/) {
-			my $account   = "\U$1"; # normalise account names to uppercase
-			my $user      = "$2";
+			my $account = uc($1); # normalise account names to uppercase
+			my $user    = $2;
+
+			next if $account_param && $account ne uc($account_param);
+			next if $user_param && $user ne $user_param;
 
 			# put in a zero usage explicitly if the user hasn't run at all
 			$user_usage_per_acc{$account}{$user} = 0;
-
 		}
 	}
 
-	close(SACCTMGR);
+	close_pipe($sacctmgr, 'sacctmgr');
 
 	if ($populate_my_accs) {
 		# but only look at my accounts, not all accounts
 		foreach my $account (sort keys %user_usage_per_acc) {
-			if (exists ($user_usage_per_acc{$account}{$thisuser}) ) {
-				push (@my_accs, $account);
+			if (defined($thisuser) && exists($user_usage_per_acc{$account}{$thisuser})) {
+				push @my_accs, $account;
 			} else {
 				# remove the account
 				delete $user_usage_per_acc{$account};
@@ -256,104 +279,111 @@ sub query_users_and_accounts( $$$ ) {
 
 # query sreport to find the actual usage, for users and/or accounts
 # populates the global %user_usage_per_acc HashOfHash
-sub query_sreport_user_and_account_usage( $$$ ) {
-	my $account_param    = shift;
-	my $balance_only     = shift;
-	my $thisuser_only    = shift;
-
-	my $rawusage;
-
-	my $cluster_str = ($clustername ne "") ? "clusters=$clustername " : "";
-	my $query_str = "sreport -t minutes -np cluster AccountUtilizationByUser start=$sreport_start end=$sreport_end $cluster_str account=$account_param ";
+sub query_sreport_user_and_account_usage {
+	my ($account_param, $thisuser_only) = @_;
 
 	if ($account_param eq "") {
 		die "$0: Unable to run sreport as the account list is empty (the user/account doesn't exist on the cluster perhaps)\n";
 	}
 
-	# open the pipe and run the query
-	open (SREPORT, "$query_str |") or die "$0: Unable to run sreport: $!\n";
+	validate_account_list($account_param);
+	my %requested_accs = map { uc($_) => 1 } split(/,/, $account_param);
 
-	while (<SREPORT>) {
+	my @cmd = (
+		'sreport', '-t', 'minutes', '-np', 'cluster', 'AccountUtilizationByUser',
+		"start=$sreport_start",
+		"end=$sreport_end",
+		"clusters=$clustername",
+		"account=$account_param",
+	);
+
+	# open the pipe and run the query
+	open(my $sreport, '-|', @cmd)
+		or die "$0: Unable to run sreport: $!\n";
+
+	while (<$sreport>) {
+		chomp;
 		# only show outputs for accounts we're part of
 		if (/^\s*[^|]+\|([^|]*)\|([^|]*)\|[^|]*\|([^|]*)/) {
-			$account      = "\U$1"; # normalise account names to uppercase
-			$user         = $2;
-			$rawusage     = $3;
+			my $account = uc($1); # normalise account names to uppercase
+			my $user    = $2;
+			my $raw_str = $3;
+			my $rawusage = ($raw_str =~ /^\d+(?:\.\d+)?$/) ? $raw_str : 0;
 
-			if (exists( $acc_limits{$account} ) && $user eq "") {
+			next unless exists($requested_accs{$account}) && exists($acc_limits{$account});
+
+			if ($user eq "") {
 				# the first line is the overall account usage
 				$acc_usage{$account} = $rawusage;
-
-				# if we only want the unformatted balance, then we're done
-				if ($balance_only) {
-					last;
+			} elsif ($thisuser_only) {
+				if (defined($thisuser) && $user eq $thisuser) {
+					# only reporting on the given user, not on all users in the account
+					$user_usage_per_acc{$account}{$thisuser} = $rawusage;
 				}
-
-			} elsif ($thisuser_only && $user eq $thisuser && exists( $acc_limits{$account} )) {
-				# only reporting on the given user, not on all users in the account
-				$user_usage_per_acc{$account}{$thisuser} = $rawusage;
-
-			} elsif (exists( $acc_limits{$account} )) {
+			} else {
 				# otherwise report on all users in the account
 				$user_usage_per_acc{$account}{$user} = $rawusage;
-
 			}
 		}
 	}
 
-	close(SREPORT);
+	close_pipe($sreport, 'sreport');
 }
 
 # query sshare to find the actual usage, for users and/or accounts
 # populates the global %user_usage_per_acc HashOfHash
-sub query_sshare_user_and_account_usage( $$$ ) {
-	my $account_param    = shift;
-	my $balance_only     = shift;
-	my $thisuser_only    = shift;
-
-	my $rawusage;
-
-	my $cluster_str = ($clustername ne "") ? "-M $clustername " : "";
-	my $user_str  = ($thisuser_only ne "") ? "" : "-a ";
-
-	my $query_str = "sshare -hp $cluster_str $user_str -A $account_param ";
+sub query_sshare_user_and_account_usage {
+	my ($account_param, $balance_only, $thisuser_only) = @_;
 
 	if ($account_param eq "") {
 		die "$0: Unable to run sshare as the account list is empty (the user/account doesn't exist on the cluster perhaps)\n";
 	}
 
-	# open the pipe and run the query
-	open (SSHARE, "$query_str |") or die "$0: Unable to run sshare $!\n";
+	validate_account_list($account_param);
+	my %requested_accs = map { uc($_) => 1 } split(/,/, $account_param);
 
-	while (<SSHARE>) {
+	my @cmd = ('sshare', '-hp', '-M', $clustername);
+	if ($thisuser_only) {
+		validate_identifier('username', $thisuser);
+		push @cmd, '-u', $thisuser;
+	} else {
+		push @cmd, '-a';
+	}
+	push @cmd, '-A', $account_param;
+
+	# open the pipe and run the query
+	open(my $sshare, '-|', @cmd)
+		or die "$0: Unable to run sshare: $!\n";
+
+	while (<$sshare>) {
+		chomp;
 		# only show outputs for accounts we're part of
 		if (/^\s*([^|]+)\|([^|]*)\|[^|]*\|[^|]*\|([^|]*)/) {
-			$account      = "\U$1"; # normalise account names to uppercase
-			$user         = $2;
-			$rawusage     = $3;
+			my $account = uc($1); # normalise account names to uppercase
+			my $user    = $2;
+			my $raw_str = $3;
+			my $rawusage = ($raw_str =~ /^\d+(?:\.\d+)?$/) ? $raw_str : 0;
 
-			if (exists( $acc_limits{$account} ) && $user eq "") {
+			next unless exists($requested_accs{$account}) && exists($acc_limits{$account});
+
+			if ($user eq "") {
 				# the first line is the overall account usage
 				$acc_usage{$account} = sprintf("%.0f", $rawusage/60); # sshare reports in seconds
-
-				# if we only want the unformatted balance, then we're done
-				if ($balance_only) {
-					last;
+			} elsif (!$balance_only) {
+				if ($thisuser_only) {
+					if (defined($thisuser) && $user eq $thisuser) {
+						# only reporting on the given user, not on all users in the account
+						$user_usage_per_acc{$account}{$thisuser} = sprintf("%.0f", $rawusage/60); # sshare reports in seconds
+					}
+				} else {
+					# otherwise report on all users in the account
+					$user_usage_per_acc{$account}{$user} = sprintf("%.0f", $rawusage/60); # sshare reports in seconds
 				}
-
-			} elsif ($thisuser_only && $user eq $thisuser && exists( $acc_limits{$account} )) {
-				# only reporting on the given user, not on all users in the account
-				$user_usage_per_acc{$account}{$thisuser} = sprintf("%.0f", $rawusage/60); # sshare reports in seconds
-
-			} elsif (exists( $acc_limits{$account} )) {
-				# otherwise report on all users in the account
-				$user_usage_per_acc{$account}{$user} = sprintf("%.0f", $rawusage/60); # sshare reports in seconds
-
 			}
 		}
 	}
 
-	close(SSHARE);
+	close_pipe($sshare, 'sshare');
 }
 
 
@@ -368,29 +398,41 @@ if (defined($opts{h})) {
 }
 
 if (defined($opts{c})) {
-	$clustername = $opts{c};
+	$clustername = validate_identifier('cluster name', $opts{c});
 }
 
 if (defined($opts{b})) {
 	$show_unformatted_balance = 1;
 	$showallusers = 0;
-	$accountname = "\U$opts{b}"; # normalise account names to uppercase
+	$accountname = uc(validate_identifier('account name', $opts{b}));
 }
 
 if (defined($opts{a})) {
-	$accountname = "\U$opts{a}"; # normalise account names to uppercase
+	if ($show_unformatted_balance) {
+		die "$0: the '-b' and '-a' options cannot be combined. Exiting..\n";
+	}
+	$accountname = uc(validate_identifier('account name', $opts{a}));
 }
 
 if (defined($opts{A})) {
+	if ($show_unformatted_balance) {
+		die "$0: the '-b' and '-A' options cannot be combined. Exiting..\n";
+	}
 	$showallaccs = 1;
 }
 
 if (defined($opts{u})) {
-	$thisuser = $opts{u};
+	$thisuser = validate_identifier('username', $opts{u});
+} elsif (defined($thisuser)) {
+	validate_identifier('username', $thisuser);
 }
 
 if (defined($opts{U})) {
 	$showallusers = 0;
+}
+
+if (!$showallusers && $showallaccs) {
+	die "$0: the '-U' and '-A' options cannot be combined. Exiting..\n";
 }
 
 if (defined($opts{s})) {
@@ -402,9 +444,6 @@ if (defined($opts{s})) {
 
 	$sreport_start = $opts{s};
 	$sreport_end   = strftime "%Y-%m-%d", (localtime(time() + $SREPORT_END_OFFSET));
-#} else {
-#	$sreport_start = strftime "%Y-%m-%d", (localtime(time() - $SREPORT_START_OFFSET));
-#	$sreport_end   = strftime "%Y-%m-%d", (localtime(time() + $SREPORT_END_OFFSET));
 }
 
 
@@ -414,79 +453,103 @@ if (defined($opts{s})) {
 #####################################################################
 
 if ($clustername eq "") {
-	open (SCONTROL, 'scontrol show config |')
+	open(my $scontrol, '-|', 'scontrol', 'show', 'config')
 		or die "$0: Unable to run scontrol: $!\n";
 
-	while (<SCONTROL>) {
+	while (<$scontrol>) {
 		if (/^ClusterName\s*=\s*(\S+)/) {
 			$clustername = $1;
 		}
 	}
 
-	close(SCONTROL);
+	close_pipe($scontrol, 'scontrol');
 
 	if ($clustername eq "") {
 		die "$0: Unable to determine local cluster name via scontrol. Exiting..\n";
 	}
+	validate_identifier('cluster name', $clustername);
 }
 
 
 #####################################################################
-# run sacctmgr to find all Account limits from the list of 
-# Assocations
+# run sacctmgr to find all Account limits from the list of
+# Associations
 # note that gives us the current active Accounts, which is useful
 # because sreport will show usage from deleted accounts
 #####################################################################
 
-open (SACCTMGR, "sacctmgr list association cluster=$clustername format='Account,GrpCPUMins'" .
-		" -p -n |")
-	or die "$0: Unable to run sacctmgr: $!\n";
+open(my $sacctmgr, '-|',
+	'sacctmgr', 'list', 'association',
+	"cluster=$clustername",
+	'format=Account,User,GrpCPUMins',
+	'-p', '-n',
+) or die "$0: Unable to run sacctmgr: $!\n";
 
 # GrpCPUMins are not in 'sreport'
-while (<SACCTMGR>) {
-	# format is "acct_string|nnnn|" where nnnn is the number of GrpCPUMins allocated
-	if (/^([^|]+)\|([^|]*)/) {
-		if ($2 ne "") {
-			$acc_limits{"\U$1"} = sprintf("%.0f", $2); # normalise account names to uppercase
-		} elsif (!exists($acc_limits{"\U$1"})) {
+while (<$sacctmgr>) {
+	chomp;
+	# format is "acct_string|user_string|nnnn|" where nnnn is the number of GrpCPUMins allocated
+	# only account-level associations (empty user_string) define account limits
+	if (/^([^|]+)\|([^|]*)\|([^|]*)/) {
+		my $acct  = uc($1); # normalise account names to uppercase
+		my $usr   = $2;
+		my $limit = $3;
+
+		next if $usr ne "";
+
+		if ($limit =~ /^\d+(?:\.\d+)?$/) {
+			$acc_limits{$acct} = sprintf("%.0f", $limit);
+		} elsif (!exists($acc_limits{$acct})) {
 			# store all accounts, even those without GrpCPUMins allocated, so we can report usage
-			$acc_limits{"\U$1"} = 0; # normalise account names to uppercase
+			$acc_limits{$acct} = 0;
 		}
 	}
-
 }
 
-close(SACCTMGR);
-
-
-######################################################################
-## quick sanity check - did we find any GrpCPUMins ?
-## removing this check, as we are now storing all accounts in %acc_limits
-######################################################################
-#
-#if ((scalar keys %acc_limits) == 0) {
-#	warn "$0: warning: unable to find any GrpCPUMins set on Accounts in cluster '$clustername' via sacctmgr. Only Usage will be reported, not available balance.\n";
-#}
+close_pipe($sacctmgr, 'sacctmgr');
 
 
 #########################################################################################
 # main code: there are a few different combinations:
-# - Scenario #1 showallusers in a named account
-# - Scenario #2 showallusers in every account, not just mine
-# - Scenario #3 showallusers in all of my accounts
-# - Scenario #4 show unformatted balance as a single figure, for the named account
-# - Scenario #5 show only my usage, in all of my accounts
+# - Scenario #1 show unformatted balance as a single figure, for the named account (-b)
+# - Scenario #2 showallusers in a named account (-a)
+# - Scenario #3 show only my usage in a named account (-U -a)
+# - Scenario #4 showallusers in every account, not just mine (-A)
+# - Scenario #5 showallusers in all of my accounts (default)
+# - Scenario #6 show only my usage, in all of my accounts (-U)
 #########################################################################################
 
 
-if ($showallusers && $accountname ne "") {
+if ($show_unformatted_balance && $accountname ne "") {
 	#####################################################################
-	# - Scenario #1 showallusers in a named account
+	# - Scenario #1 show unformatted balance as a single figure, for the named account
+	# show only the balance for $accountname, unformatted
+	#####################################################################
+
+	if (!exists($acc_limits{$accountname})) {
+		die "$0: account '$accountname' doesn't exist. Exiting..\n";
+	}
+
+	# SSHARE: get the usage value, for the single given account
+	query_sshare_user_and_account_usage($accountname, 1, 0);
+
+	if (!defined($acc_usage{$accountname}) || $acc_usage{$accountname} eq "") {
+		die "$0: invalid account string '$accountname'\n";
+	}
+
+	if ($acc_limits{$accountname} == 0) {
+		print "N/A\n";
+	} else {
+		# this is minutes - we need to convert to hours
+		printf "%.0f\n", (($acc_limits{$accountname} - $acc_usage{$accountname})/60);
+	}
+
+} elsif ($showallusers && $accountname ne "") {
+	#####################################################################
+	# - Scenario #2 showallusers in a named account
 	# only look to a specified account, rather than all
 	# show all users in the given account
 	#####################################################################
-
-	my $cluster_str = ($clustername ne "") ? "clusters=$clustername " : "";
 
 	if (!exists($acc_limits{$accountname})) {
 		die "$0: account '$accountname' doesn't exist. Exiting..\n";
@@ -494,37 +557,61 @@ if ($showallusers && $accountname ne "") {
 
 	# first obtain the full list of users for this account; sreport won't report
 	# on them if they have no usage
-	query_users_and_accounts($accountname, "", "");
+	query_users_and_accounts($accountname, "", 0);
 
 	if (defined($opts{s})) {
-		# SREPORT: get the usage values (for all users in the accounts), for just the named account
-		query_sreport_user_and_account_usage($accountname, "", "");
+		# SREPORT: get the usage values (for all users in the account), for just the named account
+		query_sreport_user_and_account_usage($accountname, 0);
 	} else {
-		# SSHARE get the usage values (for all users in the accounts), for just the named account
-		query_sshare_user_and_account_usage($accountname, "", "");
+		# SSHARE: get the usage values (for all users in the account), for just the named account
+		query_sshare_user_and_account_usage($accountname, 0, 0);
 	}
 
 	# display formatted output
 	print_results(1, 0, 0, defined($opts{s}));
 
+} elsif (!$showallusers && $accountname ne "") {
+	#####################################################################
+	# - Scenario #3 show only my usage in a named account (-U -a)
+	#####################################################################
+
+	if (!exists($acc_limits{$accountname})) {
+		die "$0: account '$accountname' doesn't exist. Exiting..\n";
+	}
+
+	query_users_and_accounts($accountname, $thisuser, 1);
+
+	if (!@my_accs) {
+		die "$0: user '$thisuser' has no association with account '$accountname'. Exiting..\n";
+	}
+
+	if (defined($opts{s})) {
+		# SREPORT: get the usage values (for just the given user), for the named account
+		query_sreport_user_and_account_usage($accountname, 1);
+	} else {
+		# SSHARE: get the usage values (for just the given user), for the named account
+		query_sshare_user_and_account_usage($accountname, 0, 1);
+	}
+
+	# display formatted output
+	print_results(0, 0, 0, defined($opts{s}));
+
 } elsif ($showallusers && $showallaccs) {
 	#####################################################################
-	# - Scenario #2 showallusers in every account, not just mine
+	# - Scenario #4 showallusers in every account, not just mine
 	# we need to show all users in ALL Accounts
 	#####################################################################
 
-	my $cluster_str = ($clustername ne "") ? "clusters=$clustername " : "";
-
 	# first obtain the full list of users for all accounts; sreport won't report
 	# on them if they have no usage
-	query_users_and_accounts("", "", "");
+	query_users_and_accounts("", "", 0);
 
 	if (defined($opts{s})) {
 		# SREPORT: get the usage values (for all users in the accounts), for all accounts (all the ones found by sacctmgr above)
-		query_sreport_user_and_account_usage(join(',', sort(keys (%acc_limits))), "", "");
+		query_sreport_user_and_account_usage(join(',', sort(keys (%acc_limits))), 0);
 	} else {
 		# SSHARE: get the usage values (for all users in the accounts), for all accounts (all the ones found by sacctmgr above)
-		query_sshare_user_and_account_usage(join(',', sort(keys (%acc_limits))), "", "");
+		query_sshare_user_and_account_usage(join(',', sort(keys (%acc_limits))), 0, 0);
 	}
 
 	# display formatted output
@@ -532,17 +619,11 @@ if ($showallusers && $accountname ne "") {
 
 } elsif ($showallusers) {
 	#####################################################################
-	# - Scenario #3 showallusers in all of my accounts
+	# - Scenario #5 showallusers in all of my accounts
 	# if we need to show all users in all our Accounts, then we have to
 	# run sacctmgr first, then sreport - first to find all Accounts that I'm a part of,
 	# and secondly to dump all users in those accounts
 	#####################################################################
-
-	my $cluster_str = ($clustername ne "") ? "clusters=$clustername " : "";
-
-	###############################################################################
-	# sacctmgr #1 -- obtain the usage for this user, and also the list of all of their accounts
-	###############################################################################
 
 	# first obtain the full list of users for all accounts; sreport won't report
 	# on them if they have no usage
@@ -550,64 +631,34 @@ if ($showallusers && $accountname ne "") {
 
 	if (defined($opts{s})) {
 		# SREPORT: get the usage values (for all users in the accounts), for all the accounts of the given user
-		query_sreport_user_and_account_usage(join(',', sort(@my_accs)), "", "");
+		query_sreport_user_and_account_usage(join(',', sort(@my_accs)), 0);
 	} else {
-		# SSHARE get the usage values (for all users in the accounts), for all the accounts of the given user
-		query_sshare_user_and_account_usage(join(',', sort(@my_accs)), "", "");
+		# SSHARE: get the usage values (for all users in the accounts), for all the accounts of the given user
+		query_sshare_user_and_account_usage(join(',', sort(@my_accs)), 0, 0);
 	}
 
 	# display formatted output
 	print_results(1, 1, 0, defined($opts{s}));
 
-} elsif ($show_unformatted_balance && $accountname ne "") {
-	#####################################################################
-	# - Scenario #4 show unformatted balance as a single figure, for the named account
-	# show only the balance for $accountname, unformatted
-	#####################################################################
-
-	#my $cluster_str = ($clustername ne "") ? "-M $clustername " : "";
-	my $cluster_str = ($clustername ne "") ? "clusters=$clustername " : "";
-
-	if (!exists($acc_limits{$accountname})) {
-		die "$0: account '$accountname' doesn't exist. Exiting..\n";
-	}
-
-	# SSHARE: get the usage value, for all single given account
-	query_sshare_user_and_account_usage($accountname, 1, "");
-
-	if ($acc_usage{$accountname} eq "") {
-		die "$0: invalid account string '$accountname'\n";
-	}
-
-	# this is minutes - we need to convert to hours
-	printf "%.0f\n", (($acc_limits{$accountname} - $acc_usage{$accountname})/60);
-
 } else {
 	#####################################################################
-	# - Scenario #5 show only my usage, in all of my accounts
+	# - Scenario #6 show only my usage, in all of my accounts
 	# only show my usage in the Accounts
 	# run sacctmgr first, then sreport - first to find all Accounts that I'm a part of,
 	# and secondly to dump all users in those accounts
 	#####################################################################
 
-	my $cluster_str = ($clustername ne "") ? "clusters=$clustername " : "";
-
-	###############################################################################
-	# sacctmgr #1 -- obtain the usage for this user, and also the list of all of their accounts
-	###############################################################################
-
 	query_users_and_accounts("", $thisuser, 1);
 
 	if (defined($opts{s})) {
-		# SREPORT get the usage values (for just the given user), for all the accounts of the given user
-		query_sreport_user_and_account_usage(join(',', sort(@my_accs)), "", 1);
+		# SREPORT: get the usage values (for just the given user), for all the accounts of the given user
+		query_sreport_user_and_account_usage(join(',', sort(@my_accs)), 1);
 	} else {
 		# SSHARE: get the usage values (for just the given user), for all the accounts of the given user
-		query_sshare_user_and_account_usage(join(',', sort(@my_accs)), "", 1);
+		query_sshare_user_and_account_usage(join(',', sort(@my_accs)), 0, 1);
 	}
 
 	# display formatted output
 	print_results(0, 0, 0, defined($opts{s}));
 
 }
-
