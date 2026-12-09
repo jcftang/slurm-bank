@@ -13,7 +13,7 @@ Run the fast checks with:
     bash .ci/check-source.sh
     bash .ci/install-smoke.sh
 
-Source checks require ShellCheck and Perl Switch. Broader ShellCheck warnings
+Source checks require ShellCheck. Broader ShellCheck warnings
 are not yet enforced. SC2145 is baselined only for four existing logging calls
 in src/sbank-common; all other error-level rules apply. Vendored shFlags is
 exercised by the functional tests rather than held to the application's lint
@@ -44,7 +44,7 @@ workflow needs its first successful hosted run before being promoted to a
 required PR check; the scripts fail if readiness or assertions time out.
 
 The RPM job installs the built package with dependency resolution and runs both
-mock suites against installed files. The spec declares the Switch, flock and
+mock suites against installed files. The spec declares the flock and
 other command dependencies used by the application. Existing live `make test`
 is deliberately not invoked against a shared or production Slurm cluster.
 

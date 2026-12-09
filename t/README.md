@@ -13,10 +13,6 @@ checks the exact `sacctmgr`/`scontrol`/`sinfo`/`sacct`/`sbatch` calls emitted by
 mutating operations, and directly exercises the Perl balance and CPU-capacity
 helpers with deterministic command output.
 
-`_sbank-common-cpu_hrs.pl` depends on the Perl `Switch` module. The functional
-suite skips only that helper's assertions if `Switch` is unavailable; CI
-installs the module so those paths are always tested there.
-
 ## Continuous integration
 
 See [the CI guide](../doc/ci.mdwn) for required mock/source/package checks and
