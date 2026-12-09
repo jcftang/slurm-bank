@@ -17,5 +17,13 @@ shellcheck --shell=bash --severity=error --exclude=SC2145 src/sbank-common
 sh -n bump-version expiredb/expireprojects.sh
 shellcheck --shell=sh --severity=error bump-version expiredb/expireprojects.sh
 for file in src/*.pl mdwn2man wvtestrun; do
-    perl -c "$file"
+    if ! out=$(perl -cw "$file" 2>&1); then
+        printf '%s\n' "$out" >&2
+        exit 1
+    fi
+    printf '%s\n' "$out"
+    if [[ "$out" != "$file syntax OK" ]]; then
+        echo "Perl warnings detected in $file" >&2
+        exit 1
+    fi
 done

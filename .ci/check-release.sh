@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+release_version=$(cat VERSION)
 version=$(sed 's/^slurm-bank-//' VERSION)
 shell_version=$(sed -n 's/^SBANK_VERSION=//p' src/sbank-version)
 rpm_version=$(awk '/^Version:/ { print $2 }' slurm-bank.spec)
 test "$version" = "$shell_version"
 test "$version" = "$rpm_version"
+if tag=$(git describe --exact-match --tags --match 'slurm-bank-*' HEAD 2>/dev/null); then
+    test "$tag" = "$release_version"
+fi
 make build
 for page in *.1; do
     test -s "$page"

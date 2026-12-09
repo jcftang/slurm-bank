@@ -1,10 +1,10 @@
 PREFIX=/usr
 BINDIR=$(DESTDIR)$(PREFIX)/bin
 HTMLDIR?=$(PREFIX)/share/doc/slurm-bank/html
-MANS=sbank sbank-deposit sbank-balance sbank-project sbank-user	\
+MANS=sbank sbank-deposit sbank-deduct sbank-balance sbank-project sbank-user	\
 	sbank-time sbank-cluster sbank-submit sbank-version	\
 	sbank-refund
-BINS=${MANS} sbank-deduct sbank-bank-common _sbank-balance.pl _sbank-common-cpu_hrs.pl
+BINS=${MANS} sbank-bank-common _sbank-balance.pl _sbank-common-cpu_hrs.pl
 VERSION=$(shell cat VERSION)
 
 # If ikiwiki is available, build static html docs suitable for being
@@ -19,7 +19,7 @@ endif
 all: build
 
 build:
-	for man in $(MANS); do \
+	set -e; for man in $(MANS); do \
 		./mdwn2man $$man 1 doc/$$man.mdwn > $$man.1; \
 	done
 
@@ -39,7 +39,7 @@ endif
 install: build
 	install -d $(DESTDIR)$(PREFIX)/bin
 	install -m644 src/shflags $(DESTDIR)$(PREFIX)/bin
-	for bin in $(BINS); do \
+	set -e; for bin in $(BINS); do \
 		install -m 644 src/$$bin $(DESTDIR)$(PREFIX)/bin; \
 	done
 	install -m 644 src/sbank-common $(DESTDIR)$(PREFIX)/bin;
@@ -48,7 +48,7 @@ install: build
 	chmod +x $(DESTDIR)$(PREFIX)/bin/_sbank-common-cpu_hrs.pl
 
 	install -d $(DESTDIR)$(PREFIX)/share/man/man1
-	for man in $(MANS); do \
+	set -e; for man in $(MANS); do \
 		install -m 0644 $$man.1 $(DESTDIR)$(PREFIX)/share/man/man1; \
 	done
 
@@ -84,7 +84,7 @@ dist-withdocs: docs
 		rsync -a --delete html/ $$(cat VERSION)/html/; \
 	fi
 	tar czvf $$(cat VERSION).tar.gz $$(cat VERSION)/
-	echo rm -rf $$(cat VERSION)
+	rm -rf $$(cat VERSION)
 
 release: dist docs
 	mkdir -p release/$$(cat VERSION)
@@ -123,4 +123,4 @@ push-docs: export-docs
 gh-pages: export-docs
 	git push origin +html:gh-pages
 
-.PHONY: docs
+.PHONY: all build html docs install install-docs runtests test check clean dist dist-withdocs release export-docs import-docs push-docs gh-pages

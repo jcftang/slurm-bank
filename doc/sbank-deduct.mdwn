@@ -1,0 +1,97 @@
+# NAME
+
+sbank-deduct - deduct CPU or GPU-hour credits from a slurm account
+
+# SYNOPSIS
+
+sbank deduct [OPTION]...
+
+# DESCRIPTION
+
+slurm bank administrative tool for removing finite resource-hour credits from
+a Slurm account. Deductions require positive whole hours. CPU is the default
+resource. GPU-hour banking is selected with `--tres gres/gpu`.
+
+CPU deductions update the legacy `GrpCPUMins` association limit. sbank refuses
+to deduct CPU-hours from an account whose `GrpCPUMins` limit is unset or when
+the requested deduction exceeds the configured CPU-minute allocation.
+
+GPU deductions update the `gres/gpu` entry in Slurm's `GrpTRESMins` and are
+limited to withdrawable credit. The account must already have a finite
+account-level `gres/gpu` limit initialized with `sbank deposit`. The `root`
+association is rejected because Slurm does not enforce `GrpTRESMins` on the
+root association.
+
+Before lowering `GrpTRESMins`, sbank checks that the cluster tracks `gres/gpu`
+in `AccountingStorageTRES` and enforces limits in `AccountingStorageEnforce`,
+reads live `GrpTRESRaw` and `TRESRunMins` state from `sshare`, and refuses to
+lower the limit into effective usage or time already committed to running jobs
+(retaining a two-minute precision reserve for whole-minute `sshare` reporting).
+sbank refreshes the account record and live `sshare` state immediately before
+writing the reduced limit and aborts if the limit changed concurrently.
+
+# CONCURRENT ADMINISTRATION
+
+Because Slurm has no atomic limit decrement operation, `sbank deduct` acquires
+an advisory `flock` on the account under `/var/lock/slurm-bank` (or
+`SLURMBANK_LOCK_DIR` when set) before reading and updating CPU or GPU limits.
+See [[sbank-deposit]](1) for full details on GPU accounting requirements,
+precision reserves, and concurrent administration caveats.
+
+# OPTIONS
+
+* -h
+
+  show help message
+
+* -d
+
+  show debug messages
+
+* -a, --account
+
+  Specify the Slurm account.
+
+* -c, --cluster
+
+  Specify the Slurm cluster.
+
+* -t, --time
+
+  Specify positive whole hours to deduct. Values must be canonical base-10
+  positive integers without leading zeroes and must fit within sbank's safe
+  integer range.
+
+* -r, --tres
+
+  Select the resource. Supported values are `cpu` (default) and `gres/gpu`.
+
+# EXAMPLES
+
+Deduct 500 CPU-hours from an account:
+
+    sbank deduct -c mycluster -a account-00049 -t 500
+
+Remove 250 currently withdrawable GPU-hours:
+
+    sbank deduct -c mycluster -a gpu-project -t 250 -r gres/gpu
+
+Inspect the live multifactor state used for GPU-limit decisions:
+
+    sshare -M mycluster -A gpu-project -l -o Account,User,GrpTRESMins,GrpTRESRaw,TRESRunMins
+
+# SEE ALSO
+
+* [[sbank]](1)
+* [[sbank-deposit]](1)
+* [[sbank-balance]](1)
+* [[sbank-project]](1)
+
+# AUTHOR
+
+Jimmy Tang <jtang@tchpc.tcd.ie>
+
+# COPYRIGHT
+
+Copyright  (C) 2011 Trinity Centre for High Performance Computing, Trinity College Dublin.
+There is NO WARRANTY, to the extent permitted by law.

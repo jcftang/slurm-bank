@@ -1,10 +1,18 @@
 #!/usr/bin/perl
 # Warning: hack
+use strict;
+use warnings;
 
-my $prog=shift;
-my $section=shift;
+my $prog = shift;
+my $section = shift;
+
+die "usage: mdwn2man <prog> <section> [file...]\n"
+	unless defined $prog && defined $section;
 
 print ".TH $prog $section\n";
+
+my $skippara = 0;
+my $inlist = 0;
 
 while (<>) {
 	s{(\\?)\[\[([^\s\|\]]+)(\|[^\s\]]+)?\]\]}{$1 ? "[[$2]]" : $2}eg;
@@ -21,22 +29,22 @@ while (<>) {
 	s/^$/.PP\n/;
 	s/^\*\s+(.*)/.IP "$1"/;
 	next if $_ eq ".PP\n" && $skippara;
-	if (/^.IP /) {
-		$inlist=1;
-		$spippara=0;
+	if (/^\.IP /) {
+		$inlist = 1;
+		$skippara = 0;
 	}
-	elsif (/.SH/) {
-		$skippara=0;
-		$inlist=0;
+	elsif (/\.SH/) {
+		$skippara = 0;
+		$inlist = 0;
 	}
 	elsif (/^\./) {
-		$skippara=1;
+		$skippara = 1;
 	}
 	else {
-		$skippara=0;
+		$skippara = 0;
 	}
 	if ($inlist && $_ eq ".PP\n") {
-		$_=".IP\n";
+		$_ = ".IP\n";
 	}
 
 	print $_;

@@ -1,7 +1,7 @@
 # Pass --with docs to rpmbuild if you want the HTML documentation (requires ikiwiki)
 
 Name:           slurm-bank
-Version:        1.4.3
+Version:        1.5.0
 Release:        1%{?dist}
 Summary:        SLURM Bank, a collection of wrapper scripts to do banking
 
@@ -13,7 +13,7 @@ BuildRoot:      %{_tmppath}/%{name}-%{version}-%{release}-root-%(%{__id_u} -n)
 
 BuildArch:      noarch
 BuildRequires:  perl, bash, rsync, make, which
-Requires:       slurm >= 2.2.0, perl, perl(Switch), bash, util-linux, coreutils, gawk, grep, sed, which, bc
+Requires:       slurm >= 2.2.0, perl, bash, util-linux, coreutils, gawk, grep, sed, which, bc
 
 %define path_settings HTMLDIR=%{_docdir}/%{name}-%{version}/html
 
@@ -53,7 +53,7 @@ rm -rf %{buildroot}
 %defattr(-,root,root,-)
 %doc AUTHORS README
 %{_mandir}/*
-%{_sysconfdir}/bash_completion.d
+%{_sysconfdir}/bash_completion.d/sbank
 %if %{?_with_docs:1}0
 %doc html/*
 %else
@@ -61,6 +61,11 @@ rm -rf %{buildroot}
 %endif
 
 %changelog
+* Wed Dec 09 2026 Jimmy Tang <jcftang@gmail.com> - 1.5.0-1
+- Align package version metadata with 1.5.0 release
+- Drop perl(Switch) runtime requirement and avoid owning /etc/bash_completion.d
+- Add sbank-deduct manual page
+
 * Thu Jun 06 2013 Paddy Doyle <paddy@tchpc.tcd.ie> - 1.3.2
 Add a '-s yyyy-mm-dd' start-date parameter to balance report.
 

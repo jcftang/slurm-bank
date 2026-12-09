@@ -12,7 +12,6 @@ mapfile -t packages < <(find "$top/RPMS" -name '*.rpm')
 test "${#packages[@]}" -eq 1
 rpm -qp --requires "${packages[0]}" | tee "$top/rpm-requires.log"
 grep -Eq '^perl([[:space:](]|$)' "$top/rpm-requires.log"
-grep -Fxq 'perl(Switch)' "$top/rpm-requires.log"
 grep -Eq '^slurm([[:space:]]|$)' "$top/rpm-requires.log"
 mkdir -p artifacts
 cp "${packages[@]}" "$top"/SRPMS/*.rpm artifacts/
