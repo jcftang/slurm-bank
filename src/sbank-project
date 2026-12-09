@@ -137,6 +137,7 @@ cmd_useradd()
 		$SACCTMGR -i update users set DefaultAccount="${FLAGS_account}" where user="${FLAGS_user}" cluster="${FLAGS_cluster}"
 	else
 		debug "not updating the default account for user ${FLAGS_user}"
+		return 0
 	fi
 
 }
