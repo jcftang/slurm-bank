@@ -303,11 +303,16 @@ expect_fail_msg "deposit rejects empty cluster even with zero hours" "cluster mu
 expect_fail_msg "deposit rejects comma-separated accounts" "without commas" run_cmd deposit -c tcluster -a a,b -t 1
 expect_fail_msg "deposit rejects comma-separated clusters" "without commas" run_cmd deposit -c c1,c2 -a gpuacct -t 1
 expect_fail_msg "deposit rejects whitespace in account" "must not contain whitespace" run_cmd deposit -c tcluster -a "my acct" -t 1
+expect_fail_msg "deposit rejects leading-dash cluster" "must not start with '-'" run_cmd deposit -c -evil -a gpuacct -t 1
+expect_fail_msg "deposit rejects leading-dash account" "must not start with '-'" run_cmd deposit -c tcluster -a -evil -t 1
+expect_fail_msg "deposit rejects leading-dash account even with zero hours" "must not start with '-'" run_cmd deposit -c tcluster -a -t -t 0
 expect_fail_msg "deduct rejects empty cluster" "cluster must not be empty" run_cmd deduct -c "" -a gpuacct -t 1
 expect_fail_msg "deduct rejects empty account" "account must not be empty" run_cmd deduct -c tcluster -a "" -t 1
 expect_fail_msg "deduct rejects comma-separated accounts" "without commas" run_cmd deduct -c tcluster -a a,b -t 1
 expect_fail_msg "deduct rejects comma-separated clusters" "without commas" run_cmd deduct -c c1,c2 -a gpuacct -t 1
 expect_fail_msg "deduct rejects whitespace in cluster" "must not contain whitespace" run_cmd deduct -c "my cluster" -a gpuacct -t 1
+expect_fail_msg "deduct rejects leading-dash cluster" "must not start with '-'" run_cmd deduct -c -evil -a gpuacct -t 1
+expect_fail_msg "deduct rejects leading-dash account" "must not start with '-'" run_cmd deduct -c tcluster -a -evil -t 1
 
 # Unsupported TRES on both deposit and deduct
 init_state

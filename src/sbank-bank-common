@@ -16,6 +16,9 @@ sbank_validate_identifier()
 		die "${LABEL} must not be empty"
 
 	case "${VALUE}" in
+		-*)
+			die "${LABEL} '${VALUE}' must not start with '-'"
+			;;
 		*,*)
 			die "${LABEL} '${VALUE}' must be a single name without commas"
 			;;
