@@ -622,6 +622,45 @@ reset_log
 run "$SBANK" deduct -c cluster-a -a project-a -t 2
 assert_log_contains 'sacctmgr -i modify account account=project-a set GrpCPUMins=180 where cluster=cluster-a' 'deduct subtracts hours converted to minutes'
 
+reset_log
+run "$SBANK" deposit -c cluster-a -a '' -t 1
+assert_rc 1 'deposit rejects empty account through real shflags'
+assert_log_not_contains 'modify account' 'deposit with empty account does not mutate accounting limit'
+
+reset_log
+run "$SBANK" deposit -c '' -a project-a -t 1
+assert_rc 1 'deposit rejects empty cluster through real shflags'
+assert_log_not_contains 'modify account' 'deposit with empty cluster does not mutate accounting limit'
+
+reset_log
+run "$SBANK" deposit -c cluster-a -a -evil -t 1
+assert_rc 1 'deposit rejects leading-dash account through real shflags'
+assert_contains "$STDERR" "must not start with '-'" 'deposit explains leading-dash account error'
+assert_log_not_contains 'modify account' 'deposit with leading-dash account does not mutate accounting limit'
+
+reset_log
+run "$SBANK" deposit -c -evil -a project-a -t 1
+assert_rc 1 'deposit rejects leading-dash cluster through real shflags'
+assert_contains "$STDERR" "must not start with '-'" 'deposit explains leading-dash cluster error'
+assert_log_not_contains 'modify account' 'deposit with leading-dash cluster does not mutate accounting limit'
+
+reset_log
+run "$SBANK" deduct -c cluster-a -a '' -t 1
+assert_rc 1 'deduct rejects empty account through real shflags'
+assert_log_not_contains 'modify account' 'deduct with empty account does not mutate accounting limit'
+
+reset_log
+run "$SBANK" deduct -c cluster-a -a -evil -t 1
+assert_rc 1 'deduct rejects leading-dash account through real shflags'
+assert_contains "$STDERR" "must not start with '-'" 'deduct explains leading-dash account error'
+assert_log_not_contains 'modify account' 'deduct with leading-dash account does not mutate accounting limit'
+
+reset_log
+run "$SBANK" deduct -c -evil -a project-a -t 1
+assert_rc 1 'deduct rejects leading-dash cluster through real shflags'
+assert_contains "$STDERR" "must not start with '-'" 'deduct explains leading-dash cluster error'
+assert_log_not_contains 'modify account' 'deduct with leading-dash cluster does not mutate accounting limit'
+
 export FAKE_BALANCE=1000
 reset_log
 run "$SBANK" balance statement -c cluster-a -a project-a -u alice -s 2026-01-01 -A -U
