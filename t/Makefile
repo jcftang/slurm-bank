@@ -4,6 +4,7 @@ all:
 
 runtests:
 	bash ./test-gpu-bank.sh
+	bash ./test-account-mgmt.sh
 	bash ./test.sh
 
 functional:
