@@ -12,7 +12,7 @@ _root=$(id -u)
 
 sbank()
 {
-    "../src/sbank" "$@"
+    "${SBANK_BIN:-../bin/sbank}" "$@"
 }
 
 WVSTART "init"

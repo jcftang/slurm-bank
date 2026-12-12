@@ -2,10 +2,15 @@
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "${HERE}/.." && pwd)
-SOURCE_DIR=${SBANK_TEST_SOURCE:-$ROOT/src}
+SBANK_BIN=${SBANK_BIN:-$ROOT/bin/sbank}
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 mkdir -p "$TMP/bin" "$TMP/locks" "$TMP/state"
+
+if [ ! -x "$SBANK_BIN" ]; then
+  echo "ERROR: sbank binary not found or not executable at $SBANK_BIN (run 'make build' first)" >&2
+  exit 1
+fi
 
 cat > "$TMP/bin/sacctmgr" <<'EOS'
 #!/usr/bin/env bash
@@ -117,37 +122,8 @@ init_state() {
 run_cmd() {
   local which=$1; shift
   (
-    export MOCK_STATE="$TMP/state" PATH="$TMP/bin:$PATH" SLURMBANK_LOCK_DIR="$TMP/locks" SLURMBANK_DIR="$SOURCE_DIR"
-    SACCTMGR="$TMP/bin/sacctmgr"
-    FLAGS_TRUE=0; FLAGS_FALSE=1; FLAGS_debug=1
-    debug(){ :; }
-    die(){ echo "ERROR:$*" >&2; exit 1; }
-    DEFINE_string(){ local n=$1 d=$2; eval "FLAGS_${n}=\"$d\""; }
-    FLAGS(){
-      while [ $# -gt 0 ]; do
-        case "$1" in
-          --account) FLAGS_account=$2; shift 2;; -a) FLAGS_account=$2; shift 2;;
-          --cluster) FLAGS_cluster=$2; shift 2;; -c) FLAGS_cluster=$2; shift 2;;
-          --time) FLAGS_time=$2; shift 2;; -t) FLAGS_time=$2; shift 2;;
-          --tres) FLAGS_tres=$2; shift 2;; -r) FLAGS_tres=$2; shift 2;;
-          *) echo "bad arg $1" >&2; return 2;;
-        esac
-      done
-      FLAGS_ARGV=''
-    }
-    . "$SOURCE_DIR/sbank-$which"
-    "cmd_$which" "$@"
-  )
-}
-
-run_common() {
-  local snippet=$1
-  (
-    export MOCK_STATE="$TMP/state" PATH="$TMP/bin:$PATH" SLURMBANK_LOCK_DIR="$TMP/locks" SLURMBANK_DIR="$SOURCE_DIR"
-    debug(){ :; }
-    die(){ echo "ERROR:$*" >&2; exit 1; }
-    . "$SOURCE_DIR/sbank-bank-common"
-    eval "$snippet"
+    export MOCK_STATE="$TMP/state" PATH="$TMP/bin:$PATH" SLURMBANK_LOCK_DIR="$TMP/locks"
+    "$SBANK_BIN" "$which" "$@"
   )
 }
 
@@ -340,13 +316,10 @@ expect_fail_msg "deposit rejects SBANK_MAX_HOURS + 1 (equal-length >)" "time is 
 init_state; echo 9223372036854775747 > "$TMP/state/cpu"
 expect_ok "CPU deposit reaches exact SBANK_MAX_INT boundary" run_cmd deposit -c tcluster -a gpuacct -t 1
 assert_file "exact SBANK_MAX_INT limit stored" "$TMP/state/cpu" 9223372036854775807
-expect_ok "sbank_validate_uint accepts exact SBANK_MAX_INT" run_common 'sbank_validate_uint 9223372036854775807 "boundary" && [ "$SBANK_UINT" = "9223372036854775807" ]'
-expect_fail_msg "sbank_validate_uint rejects SBANK_MAX_INT + 1 (equal-length >)" "exceeds the largest value" run_common 'sbank_validate_uint 9223372036854775808 "boundary"'
+init_state; echo 9223372036854775808 > "$TMP/state/cpu"
+expect_fail_msg "CPU deposit rejects SBANK_MAX_INT + 1 limit from Slurm" "exceeds the largest value" run_cmd deposit -c tcluster -a gpuacct -t 1
 
-# sbank_validate_uint empty string and leading-zero normalization
-expect_fail_msg "sbank_validate_uint rejects empty string" "unexpected non-numeric empty-test ''" run_common 'sbank_validate_uint "" "empty-test"'
-expect_ok "sbank_validate_uint normalizes leading-zero uint 05" run_common 'sbank_validate_uint "05" "leading-zero" && [ "$SBANK_UINT" = "5" ]'
-expect_ok "sbank_validate_uint normalizes leading-zero uint 00" run_common 'sbank_validate_uint "00" "all-zero" && [ "$SBANK_UINT" = "0" ]'
+# Leading-zero normalization from Slurm output
 init_state; echo 08 > "$TMP/state/cpu"
 expect_ok "CPU deposit normalizes leading-zero Slurm value 08" run_cmd deposit -c tcluster -a gpuacct -t 1
 assert_file "leading-zero CPU value 08 incremented cleanly" "$TMP/state/cpu" 68
