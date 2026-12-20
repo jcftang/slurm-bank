@@ -21,9 +21,13 @@ var (
 	tresSpecRe    = regexp.MustCompile(`^[A-Za-z0-9_/:.=-]+(?:,[A-Za-z0-9_/:.=-]+)*$`)
 )
 
-// ValidateIdentifier validates a single Slurm cluster/account/user identifier
-// matching sbank_validate_identifier semantics.
-func ValidateIdentifier(value, label string) error {
+func validateIdentifier(value, label string, strict bool) error {
+	if strict {
+		if !strictIdentRe.MatchString(value) {
+			return fmt.Errorf("invalid %s: '%s'", label, value)
+		}
+		return nil
+	}
 	if value == "" {
 		return fmt.Errorf("%s must not be empty", label)
 	}
@@ -47,12 +51,15 @@ func ValidateIdentifier(value, label string) error {
 	return nil
 }
 
+// ValidateIdentifier validates a single Slurm cluster/account/user identifier
+// matching sbank_validate_identifier semantics.
+func ValidateIdentifier(value, label string) error {
+	return validateIdentifier(value, label, false)
+}
+
 // ValidateStrictIdentifier validates identifiers for balance/cpuhrs queries.
 func ValidateStrictIdentifier(value, label string) error {
-	if !strictIdentRe.MatchString(value) {
-		return fmt.Errorf("invalid %s: '%s'", label, value)
-	}
-	return nil
+	return validateIdentifier(value, label, true)
 }
 
 // ValidateSlurmList validates a comma-separated list of strict Slurm identifiers.
@@ -173,9 +180,6 @@ func ValidateAdminLevel(level string) error {
 
 // requireFlag validates a required single Slurm identifier flag.
 func requireFlag(val, label string) error {
-	if val == "null" {
-		return fmt.Errorf("null is not a %s, no %s specified", label, label)
-	}
 	return ValidateIdentifier(val, label)
 }
 
@@ -198,52 +202,10 @@ func ValidateFairshare(value string) error {
 
 // ExtractTRES extracts a named TRES value from a comma-separated Slurm TRES string.
 func ExtractTRES(list, tres string) (value string, found bool, err error) {
-	prefix := tres + "="
-	count := 0
-	for _, part := range strings.Split(list, ",") {
-		part = strings.TrimSpace(part)
-		if strings.HasPrefix(part, prefix) {
-			count++
-			value = part[len(prefix):]
-		}
+	m, err := ParseTRESMap(list)
+	if err != nil {
+		return "", false, err
 	}
-	if count > 1 {
-		return "", false, fmt.Errorf("duplicate %s entries in Slurm TRES data", tres)
-	}
-	if count == 1 {
-		return value, true, nil
-	}
-	return "", false, nil
-}
-
-// FormatThousands formats an integer with comma thousands separators.
-func FormatThousands(n int64) string {
-	neg := n < 0
-	var u uint64
-	if neg {
-		u = uint64(-(n + 1)) + 1
-	} else {
-		u = uint64(n)
-	}
-	s := strconv.FormatUint(u, 10)
-	if len(s) <= 3 {
-		if neg {
-			return "-" + s
-		}
-		return s
-	}
-	var b strings.Builder
-	if neg {
-		b.WriteByte('-')
-	}
-	rem := len(s) % 3
-	if rem == 0 {
-		rem = 3
-	}
-	b.WriteString(s[:rem])
-	for i := rem; i < len(s); i += 3 {
-		b.WriteByte(',')
-		b.WriteString(s[i : i+3])
-	}
-	return b.String()
+	value, found = m[tres]
+	return value, found, nil
 }

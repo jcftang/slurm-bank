@@ -35,8 +35,7 @@ func MainWithService(ctx context.Context, args []string, svc *bank.Service, out,
 		if errors.Is(err, errHelp) {
 			return 0
 		}
-		fmt.Fprintf(errOut, "error: %s\n", err)
-		return 1
+		return dieErr(errOut, err.Error())
 	}
 
 	if len(rootFlags.args) == 0 {
@@ -48,12 +47,30 @@ func MainWithService(ctx context.Context, args []string, svc *bank.Service, out,
 	rest := rootFlags.args[1:]
 
 	if svc == nil {
-		client := slurm.NewClient(*debug, errOut)
+		clock := bank.NewRealClock()
+		host := bank.NewOSHostInfo()
+		audit := bank.NewFileAuditLedgerFromEnv()
+		audit.Clock = clock
+		audit.Host = host
 		svc = &bank.Service{
-			Slurm:  client,
-			Debug:  *debug,
-			LogOut: errOut,
+			Backend: slurm.NewExecAdapter(*debug, errOut),
+			Locker:  bank.NewFileLockerFromEnv(),
+			Audit:   audit,
+			Clock:   clock,
+			Host:    host,
+			Debug:   *debug,
+			LogOut:  errOut,
 		}
+	} else if *debug {
+		svcCopy := *svc
+		svcCopy.Debug = true
+		if svcCopy.LogOut == nil {
+			svcCopy.LogOut = errOut
+		}
+		if ea, ok := svcCopy.Backend.(*slurm.ExecAdapter); ok {
+			svcCopy.Backend = ea.WithDebug(true, svcCopy.LogOut)
+		}
+		svc = &svcCopy
 	}
 
 	switch subcmd {
@@ -68,7 +85,7 @@ func MainWithService(ctx context.Context, args []string, svc *bank.Service, out,
 	case "transfer":
 		return runTransfer(ctx, svc, rest, out, errOut)
 	case "audit":
-		return runAudit(rest, out, errOut)
+		return runAudit(svc, rest, out, errOut)
 	case "balance":
 		return runBalance(ctx, svc, rest, out, errOut)
 	case "cluster":
@@ -87,7 +104,8 @@ func MainWithService(ctx context.Context, args []string, svc *bank.Service, out,
 	}
 }
 
-func die(errOut io.Writer, fs *flagSet, msg string) int {
+// dieUsage reports a CLI flag/usage error and prints the command's flag help.
+func dieUsage(errOut io.Writer, fs *flagSet, msg string) int {
 	if msg != "" {
 		fmt.Fprintf(errOut, "error: %s\n", msg)
 	}
@@ -95,6 +113,48 @@ func die(errOut io.Writer, fs *flagSet, msg string) int {
 		fs.printHelp(errOut)
 	}
 	return 1
+}
+
+// dieErr reports a domain/runtime error without dumping flag help.
+func dieErr(errOut io.Writer, msg string) int {
+	if msg != "" {
+		fmt.Fprintf(errOut, "error: %s\n", msg)
+	}
+	return 1
+}
+
+// Shared flag builders (all default to "", "cpu", or "text" — never legacy "null").
+func clusterFlag(fs *flagSet, desc string) *string {
+	if desc == "" {
+		desc = "specify a cluster"
+	}
+	return fs.String("cluster", 'c', "", desc)
+}
+
+func accountFlag(fs *flagSet, desc string) *string {
+	if desc == "" {
+		desc = "specify a slurm account"
+	}
+	return fs.String("account", 'a', "", desc)
+}
+
+func userFlag(fs *flagSet, desc string) *string {
+	if desc == "" {
+		desc = "specify a user"
+	}
+	return fs.String("user", 'u', "", desc)
+}
+
+func tresFlag(fs *flagSet, def, desc string) *string {
+	return fs.String("tres", 'r', def, desc)
+}
+
+func formatFlag(fs *flagSet) *string {
+	return fs.String("format", 'F', "text", "output format: text, json, or csv")
+}
+
+func reasonFlag(fs *flagSet) *string {
+	return fs.String("reason", 0, "", "optional audit log reason")
 }
 
 func splitSubaction(args []string) (subaction string, rest []string) {
@@ -170,19 +230,19 @@ func runDeposit(ctx context.Context, svc *bank.Service, args []string, out, errO
 	switch action {
 	case "default", "deposit":
 		fs := newFlagSet("sbank deposit")
-		account := fs.String("account", 'a', "null", "specify a slurm account")
-		cluster := fs.String("cluster", 'c', "null", "specify a cluster")
+		account := accountFlag(fs, "")
+		cluster := clusterFlag(fs, "")
 		timeStr := fs.String("time", 't', "0", "specify time in whole hours")
-		tres := fs.String("tres", 'r', "cpu", "resource to credit: cpu, gres/gpu, gres/gpu:<model>, billing, node, or license/<name>")
-		reason := fs.String("reason", 0, "", "optional audit log reason")
+		tres := tresFlag(fs, "cpu", "resource to credit: cpu, gres/gpu, gres/gpu:<model>, billing, node, or license/<name>")
+		reason := reasonFlag(fs)
 		if err := fs.parse(rest, false, errOut); err != nil {
 			if errors.Is(err, errHelp) {
 				return 0
 			}
-			return die(errOut, fs, err.Error())
+			return dieUsage(errOut, fs, err.Error())
 		}
-		if err := svc.DepositWithReason(ctx, *cluster, *account, *timeStr, *tres, *reason); err != nil {
-			return die(errOut, fs, err.Error())
+		if err := svc.Deposit(ctx, *cluster, *account, *timeStr, *tres, *reason); err != nil {
+			return dieErr(errOut, err.Error())
 		}
 		return 0
 	case "help":
@@ -210,19 +270,19 @@ func runDeduct(ctx context.Context, svc *bank.Service, args []string, out, errOu
 	switch action {
 	case "default", "deduct":
 		fs := newFlagSet("sbank deduct")
-		account := fs.String("account", 'a', "null", "specify a slurm account")
-		cluster := fs.String("cluster", 'c', "null", "specify a cluster")
+		account := accountFlag(fs, "")
+		cluster := clusterFlag(fs, "")
 		timeStr := fs.String("time", 't', "0", "specify time in whole hours")
-		tres := fs.String("tres", 'r', "cpu", "resource to debit: cpu, gres/gpu, gres/gpu:<model>, billing, node, or license/<name>")
-		reason := fs.String("reason", 0, "", "optional audit log reason")
+		tres := tresFlag(fs, "cpu", "resource to debit: cpu, gres/gpu, gres/gpu:<model>, billing, node, or license/<name>")
+		reason := reasonFlag(fs)
 		if err := fs.parse(rest, false, errOut); err != nil {
 			if errors.Is(err, errHelp) {
 				return 0
 			}
-			return die(errOut, fs, err.Error())
+			return dieUsage(errOut, fs, err.Error())
 		}
-		if err := svc.DeductWithReason(ctx, *cluster, *account, *timeStr, *tres, *reason); err != nil {
-			return die(errOut, fs, err.Error())
+		if err := svc.Deduct(ctx, *cluster, *account, *timeStr, *tres, *reason); err != nil {
+			return dieErr(errOut, err.Error())
 		}
 		return 0
 	case "help":
@@ -285,16 +345,14 @@ func runTime(ctx context.Context, svc *bank.Service, args []string, out, errOut 
 			if errors.Is(err, errHelp) {
 				return 0
 			}
-			return die(errOut, fs, err.Error())
+			return dieUsage(errOut, fs, err.Error())
 		}
 		if *timeStr == "" {
-			printTimeUsage(out)
-			return die(errOut, fs, "no time specified")
+			return dieUsage(errOut, fs, "no time specified")
 		}
 		hours, err := bank.ParseSlurmTimeToHours(*timeStr)
 		if err != nil {
-			printTimeUsage(out)
-			return die(errOut, fs, err.Error())
+			return dieErr(errOut, err.Error())
 		}
 		fmt.Fprintln(out, hours)
 		return 0
@@ -308,42 +366,48 @@ func runTime(ctx context.Context, svc *bank.Service, args []string, out, errOut 
 			if errors.Is(err, errHelp) {
 				return 0
 			}
-			return die(errOut, fs, err.Error())
+			return dieUsage(errOut, fs, err.Error())
 		}
-		est, warnMsg, err := bank.EstimateCPUHours(*nodes, *ntasks, *cores, *hours, func() (int64, error) {
-			return svc.ClusterCPUPerNode(ctx, "", false)
+		est, err := svc.EstimateCPUHours(ctx, bank.EstimateRequest{
+			Nodes:       *nodes,
+			Tasks:       *ntasks,
+			CPUsPerTask: *cores,
+			Hours:       *hours,
 		})
 		if err != nil {
-			return die(errOut, fs, err.Error())
+			return dieErr(errOut, err.Error())
 		}
-		if warnMsg != "" {
-			fmt.Fprintf(errOut, "warn: %s\n", warnMsg)
+		if est.Warning != "" {
+			fmt.Fprintf(errOut, "warn: %s\n", est.Warning)
 		}
-		fmt.Fprintln(out, est)
+		fmt.Fprintln(out, est.Hours)
 		return 0
 	case "estimatescript":
 		fs := newFlagSet("sbank time estimatescript")
 		script := fs.String("scriptname", 's', "", "specify a slurm job script")
-		cluster := fs.String("cluster", 'c', "", "specify a cluster")
-		tres := fs.String("tres", 'r', "cpu", "resource to estimate: cpu, gres/gpu, or billing")
+		cluster := clusterFlag(fs, "")
+		tres := tresFlag(fs, "cpu", "resource to estimate: cpu, gres/gpu, or billing")
 		verbose := fs.Bool("verbose", 'v', false, "verbose output")
 		if err := fs.parse(rest, false, errOut); err != nil {
 			if errors.Is(err, errHelp) {
 				return 0
 			}
-			return die(errOut, fs, err.Error())
+			return dieUsage(errOut, fs, err.Error())
 		}
 		if *script == "" {
-			return die(errOut, fs, "must specify job script name")
+			return dieUsage(errOut, fs, "must specify job script name")
 		}
-		_, reqHours, err := svc.EstimateScriptTRES(ctx, *script, *cluster, *tres, errOut)
+		est, err := svc.EstimateScript(ctx, *script, *cluster, *tres)
 		if err != nil {
-			return die(errOut, fs, err.Error())
+			return dieErr(errOut, err.Error())
+		}
+		for _, w := range est.Warnings {
+			fmt.Fprintf(errOut, "warn: %s\n", w)
 		}
 		if *verbose {
-			fmt.Fprintf(out, "Requested hours = %s\n", bank.FormatThousands(reqHours))
+			fmt.Fprintf(out, "Requested hours = %s\n", bank.FormatThousands(est.Hours))
 		} else {
-			fmt.Fprintln(out, reqHours)
+			fmt.Fprintln(out, est.Hours)
 		}
 		return 0
 	default:
@@ -392,6 +456,22 @@ common options
 `)
 }
 
+func finishBalanceCheck(res bank.BalanceCheckResult, fmtNorm string, verbose bool, out, errOut io.Writer) int {
+	for _, w := range res.Warnings {
+		fmt.Fprintf(errOut, "warn: %s\n", w)
+	}
+	if err := bank.FormatBalanceCheck(res, fmtNorm, verbose, out); err != nil {
+		return dieErr(errOut, err.Error())
+	}
+	if !res.Sufficient {
+		if fmtNorm == "text" && !verbose {
+			fmt.Fprintf(errOut, "warn: The account does not have enough time to complete your request\n")
+		}
+		return 1
+	}
+	return 0
+}
+
 func runBalance(ctx context.Context, svc *bank.Service, args []string, out, errOut io.Writer) int {
 	action, rest := splitSubaction(args)
 	switch action {
@@ -400,14 +480,14 @@ func runBalance(ctx context.Context, svc *bank.Service, args []string, out, errO
 		return 0
 	case "statement":
 		fs := newFlagSet("sbank balance statement")
-		account := fs.String("account", 'a', "", "specify a slurm account")
+		account := accountFlag(fs, "")
 		account2 := fs.String("account2", 'b', "", "specify a slurm account for unformatted balance")
-		cluster := fs.String("cluster", 'c', "", "specify a cluster")
-		username := fs.String("user", 'u', "", "specify a username")
+		cluster := clusterFlag(fs, "")
+		username := userFlag(fs, "specify a username")
 		startDate := fs.String("startdate", 's', "", "specify a start-date yyyy-mm-dd")
 		endDate := fs.String("enddate", 'e', "", "specify an end-date yyyy-mm-dd (requires -s)")
-		tres := fs.String("tres", 'r', "cpu", "resource to report: cpu, gres/gpu, gres/gpu:<model>, billing, node, or license/<name>")
-		format := fs.String("format", 'F', "text", "output format: text, json, or csv")
+		tres := tresFlag(fs, "cpu", "resource to report: cpu, gres/gpu, gres/gpu:<model>, billing, node, or license/<name>")
+		format := formatFlag(fs)
 		all := fs.Bool("all", 'A', false, "show all users in the account")
 		userOnly := fs.Bool("useronly", 'U', false, "show only the current user")
 		committed := fs.Bool("committed", 0, false, "include running-job commitments and effective available balance")
@@ -415,9 +495,13 @@ func runBalance(ctx context.Context, svc *bank.Service, args []string, out, errO
 			if errors.Is(err, errHelp) {
 				return 0
 			}
-			return die(errOut, fs, err.Error())
+			return dieUsage(errOut, fs, err.Error())
 		}
-		err := svc.BalanceStatement(ctx, bank.StatementOptions{
+		fmtNorm, err := bank.ValidateOutputFormat(*format)
+		if err != nil {
+			return dieErr(errOut, err.Error())
+		}
+		report, err := svc.BalanceStatement(ctx, bank.StatementOptions{
 			Cluster:       *cluster,
 			Account:       *account,
 			RawAccount:    *account2,
@@ -428,56 +512,64 @@ func runBalance(ctx context.Context, svc *bank.Service, args []string, out, errO
 			UserOnly:      *userOnly,
 			ShowCommitted: *committed,
 			TRES:          *tres,
-			Format:        *format,
-		}, out)
+		})
 		if err != nil {
-			fmt.Fprintf(errOut, "error: %s\n", err)
-			return 1
+			return dieErr(errOut, err.Error())
+		}
+		if err := bank.FormatBalanceReport(report, fmtNorm, out); err != nil {
+			return dieErr(errOut, err.Error())
 		}
 		return 0
 	case "request":
 		fs := newFlagSet("sbank balance request")
-		account := fs.String("account", 'a', "", "specify a slurm account")
-		cluster := fs.String("cluster", 'c', "", "specify a cluster")
+		account := accountFlag(fs, "")
+		cluster := clusterFlag(fs, "")
 		reqHours := fs.Int("time", 't', 0, "specify time in hours")
-		tres := fs.String("tres", 'r', "cpu", "resource to check: cpu, gres/gpu, gres/gpu:<model>, billing, node, or license/<name>")
-		format := fs.String("format", 'F', "text", "output format: text, json, or csv")
+		tres := tresFlag(fs, "cpu", "resource to check: cpu, gres/gpu, gres/gpu:<model>, billing, node, or license/<name>")
+		format := formatFlag(fs)
 		verbose := fs.Bool("verbose", 'v', false, "verbose output, including current balance, requested hours and expected balance")
 		if err := fs.parse(rest, false, errOut); err != nil {
 			if errors.Is(err, errHelp) {
 				return 0
 			}
-			return die(errOut, fs, err.Error())
+			return dieUsage(errOut, fs, err.Error())
 		}
-		ok, err := svc.BalanceRequestWithOptions(ctx, *cluster, *account, *reqHours, *tres, *format, *verbose, out, errOut)
+		fmtNorm, err := bank.ValidateOutputFormat(*format)
 		if err != nil {
-			return die(errOut, fs, err.Error())
+			return dieErr(errOut, err.Error())
 		}
-		if !ok {
-			return 1
+		res, err := svc.BalanceRequest(ctx, bank.BalanceCheckRequest{
+			Cluster:        *cluster,
+			Account:        *account,
+			RequestedHours: *reqHours,
+			TRES:           *tres,
+		})
+		if err != nil {
+			return dieErr(errOut, err.Error())
 		}
-		return 0
+		return finishBalanceCheck(res, fmtNorm, *verbose, out, errOut)
 	case "checkscript":
 		fs := newFlagSet("sbank balance checkscript")
 		script := fs.String("scriptname", 's', "", "specify a slurm job script")
-		cluster := fs.String("cluster", 'c', "", "specify a cluster")
-		tres := fs.String("tres", 'r', "cpu", "resource to check: cpu, gres/gpu, gres/gpu:<model>, or billing")
-		format := fs.String("format", 'F', "text", "output format: text, json, or csv")
+		cluster := clusterFlag(fs, "")
+		tres := tresFlag(fs, "cpu", "resource to check: cpu, gres/gpu, gres/gpu:<model>, or billing")
+		format := formatFlag(fs)
 		verbose := fs.Bool("verbose", 'v', false, "verbose output, including current balance, requested hours and expected balance")
 		if err := fs.parse(rest, false, errOut); err != nil {
 			if errors.Is(err, errHelp) {
 				return 0
 			}
-			return die(errOut, fs, err.Error())
+			return dieUsage(errOut, fs, err.Error())
 		}
-		ok, err := svc.BalanceCheckScriptWithOptions(ctx, *script, *cluster, *tres, *format, *verbose, out, errOut)
+		fmtNorm, err := bank.ValidateOutputFormat(*format)
 		if err != nil {
-			return die(errOut, fs, err.Error())
+			return dieErr(errOut, err.Error())
 		}
-		if !ok {
-			return 1
+		res, err := svc.BalanceCheckScript(ctx, *script, *cluster, *tres)
+		if err != nil {
+			return dieErr(errOut, err.Error())
 		}
-		return 0
+		return finishBalanceCheck(res, fmtNorm, *verbose, out, errOut)
 	default:
 		fmt.Fprintf(errOut, "warn: Unknown subcommand: '%s'\n", action)
 		printBalanceUsage(out)
@@ -507,132 +599,131 @@ func runCluster(ctx context.Context, svc *bank.Service, args []string, out, errO
 	case "list":
 		fs := newFlagSet("sbank cluster list")
 		all := fs.Bool("all", 'a', false, "show all clusters")
-		format := fs.String("format", 'F', "text", "output format: text, json, or csv")
+		format := formatFlag(fs)
 		if err := fs.parse(rest, false, errOut); err != nil {
 			if errors.Is(err, errHelp) {
 				return 0
 			}
-			return die(errOut, fs, err.Error())
+			return dieUsage(errOut, fs, err.Error())
 		}
-		if *all {
-			clusters, err := svc.ClusterListAll(ctx)
-			if err != nil {
-				return die(errOut, fs, err.Error())
-			}
-			if err := bank.FormatClusterList(clusters, *format, out); err != nil {
-				return die(errOut, fs, err.Error())
-			}
-			return 0
-		}
-		c, err := svc.ClusterLocal(ctx)
+		fmtNorm, err := bank.ValidateOutputFormat(*format)
 		if err != nil {
-			return die(errOut, fs, err.Error())
+			return dieErr(errOut, err.Error())
 		}
-		if err := bank.FormatClusterList([]string{c}, *format, out); err != nil {
-			return die(errOut, fs, err.Error())
+		var clusters []string
+		if *all {
+			clusters, err = svc.ClusterListAll(ctx)
+		} else {
+			var c string
+			c, err = svc.ClusterLocal(ctx)
+			if err == nil {
+				clusters = []string{c}
+			}
+		}
+		if err != nil {
+			return dieErr(errOut, err.Error())
+		}
+		if err := bank.FormatClusterList(clusters, fmtNorm, out); err != nil {
+			return dieErr(errOut, err.Error())
 		}
 		return 0
 	case "create":
 		fs := newFlagSet("sbank cluster create")
-		cluster := fs.String("cluster", 'c', "null", "specify a cluster")
+		cluster := clusterFlag(fs, "")
 		if err := fs.parse(rest, false, errOut); err != nil {
 			if errors.Is(err, errHelp) {
 				return 0
 			}
-			return die(errOut, fs, err.Error())
+			return dieUsage(errOut, fs, err.Error())
 		}
 		if err := svc.ClusterCreate(ctx, *cluster); err != nil {
-			return die(errOut, fs, err.Error())
+			return dieErr(errOut, err.Error())
 		}
 		return 0
 	case "delete":
 		fs := newFlagSet("sbank cluster delete")
-		cluster := fs.String("cluster", 'c', "null", "specify a cluster")
+		cluster := clusterFlag(fs, "")
 		if err := fs.parse(rest, false, errOut); err != nil {
 			if errors.Is(err, errHelp) {
 				return 0
 			}
-			return die(errOut, fs, err.Error())
+			return dieUsage(errOut, fs, err.Error())
 		}
 		if err := svc.ClusterDelete(ctx, *cluster); err != nil {
-			return die(errOut, fs, err.Error())
+			return dieErr(errOut, err.Error())
 		}
 		return 0
 	case "cpupernode":
 		fs := newFlagSet("sbank cluster cpupernode")
 		min := fs.Bool("min", 'm', false, "return lowest value of cpu per node")
-		cluster := fs.String("cluster", 'c', "", "specify a cluster")
+		cluster := clusterFlag(fs, "")
 		if err := fs.parse(rest, false, errOut); err != nil {
 			if errors.Is(err, errHelp) {
 				return 0
 			}
-			return die(errOut, fs, err.Error())
+			return dieUsage(errOut, fs, err.Error())
 		}
 		cpus, err := svc.ClusterCPUPerNode(ctx, *cluster, *min)
 		if err != nil {
-			return die(errOut, fs, err.Error())
+			return dieErr(errOut, err.Error())
 		}
 		fmt.Fprintln(out, cpus)
 		return 0
 	case "cpuhrs":
 		fs := newFlagSet("sbank cluster cpuhrs")
-		cluster := fs.String("cluster", 'c', "", "specify a cluster")
-		format := fs.String("format", 'F', "text", "output format: text, json, or csv")
+		cluster := clusterFlag(fs, "")
+		format := formatFlag(fs)
 		if err := fs.parse(rest, false, errOut); err != nil {
 			if errors.Is(err, errHelp) {
 				return 0
 			}
-			return die(errOut, fs, err.Error())
+			return dieUsage(errOut, fs, err.Error())
 		}
 		c := *cluster
 		if c == "" {
 			var err error
 			c, err = svc.ClusterLocal(ctx)
 			if err != nil || c == "" {
-				return die(errOut, fs, "no cluster specified, and unable to determine local cluster")
+				return dieErr(errOut, "no cluster specified, and unable to determine local cluster")
 			}
 		}
 		fmtNorm, err := bank.ValidateOutputFormat(*format)
 		if err != nil {
-			return die(errOut, fs, err.Error())
-		}
-		if fmtNorm == "text" {
-			for _, interval := range []string{"year", "month", "week", "day"} {
-				if err := svc.ClusterCPUHrs(ctx, c, "", interval, "hours", out); err != nil {
-					return die(errOut, fs, err.Error())
-				}
-			}
-			return 0
+			return dieErr(errOut, err.Error())
 		}
 		var allRows []bank.ClusterCapacityRow
 		for _, interval := range []string{"year", "month", "week", "day"} {
-			rows, err := svc.ClusterCPUHrsRows(ctx, c, "", interval)
+			rows, err := svc.ClusterCapacity(ctx, c, "", interval)
 			if err != nil {
-				return die(errOut, fs, err.Error())
+				return dieErr(errOut, err.Error())
 			}
 			allRows = append(allRows, rows...)
 		}
-		if err := bank.FormatClusterCapacity(allRows, fmtNorm, out); err != nil {
-			return die(errOut, fs, err.Error())
+		if err := bank.FormatClusterCapacity(allRows, "hours", fmtNorm, out); err != nil {
+			return dieErr(errOut, err.Error())
 		}
 		return 0
 	case "weights":
 		fs := newFlagSet("sbank cluster weights")
-		cluster := fs.String("cluster", 'c', "", "specify a cluster")
+		cluster := clusterFlag(fs, "")
 		partition := fs.String("partition", 'p', "", "specify a partition")
-		format := fs.String("format", 'F', "text", "output format: text, json, or csv")
+		format := formatFlag(fs)
 		if err := fs.parse(rest, false, errOut); err != nil {
 			if errors.Is(err, errHelp) {
 				return 0
 			}
-			return die(errOut, fs, err.Error())
+			return dieUsage(errOut, fs, err.Error())
+		}
+		fmtNorm, err := bank.ValidateOutputFormat(*format)
+		if err != nil {
+			return dieErr(errOut, err.Error())
 		}
 		rows, err := svc.ClusterBillingWeights(ctx, *cluster, *partition)
 		if err != nil {
-			return die(errOut, fs, err.Error())
+			return dieErr(errOut, err.Error())
 		}
-		if err := bank.FormatBillingWeights(rows, *format, out); err != nil {
-			return die(errOut, fs, err.Error())
+		if err := bank.FormatBillingWeights(rows, fmtNorm, out); err != nil {
+			return dieErr(errOut, err.Error())
 		}
 		return 0
 	default:
@@ -669,8 +760,8 @@ func runProject(ctx context.Context, svc *bank.Service, args []string, out, errO
 		return 0
 	case "create":
 		fs := newFlagSet("sbank project create")
-		account := fs.String("account", 'a', "null", "specify a slurm account")
-		cluster := fs.String("cluster", 'c', "null", "specify a cluster")
+		account := accountFlag(fs, "")
+		cluster := clusterFlag(fs, "")
 		parent := fs.String("parent", 0, "", "parent account (default: root)")
 		org := fs.String("org", 0, "", "organization metadata")
 		desc := fs.String("desc", 0, "", "account description")
@@ -681,9 +772,9 @@ func runProject(ctx context.Context, svc *bank.Service, args []string, out, errO
 			if errors.Is(err, errHelp) {
 				return 0
 			}
-			return die(errOut, fs, err.Error())
+			return dieUsage(errOut, fs, err.Error())
 		}
-		if err := svc.ProjectCreateWithOptions(ctx, bank.ProjectCreateOptions{
+		if err := svc.ProjectCreate(ctx, bank.ProjectCreateOptions{
 			Cluster:     *cluster,
 			Account:     *account,
 			Parent:      *parent,
@@ -693,13 +784,13 @@ func runProject(ctx context.Context, svc *bank.Service, args []string, out, errO
 			DefaultQOS:  *defaultQOS,
 			Fairshare:   *fairshare,
 		}); err != nil {
-			return die(errOut, fs, err.Error())
+			return dieErr(errOut, err.Error())
 		}
 		return 0
 	case "modify":
 		fs := newFlagSet("sbank project modify")
-		account := fs.String("account", 'a', "null", "specify a slurm account")
-		cluster := fs.String("cluster", 'c', "null", "specify a cluster")
+		account := accountFlag(fs, "")
+		cluster := clusterFlag(fs, "")
 		parent := fs.String("parent", 0, "", "new parent account")
 		org := fs.String("org", 0, "", "organization metadata")
 		desc := fs.String("desc", 0, "", "account description")
@@ -713,7 +804,7 @@ func runProject(ctx context.Context, svc *bank.Service, args []string, out, errO
 			if errors.Is(err, errHelp) {
 				return 0
 			}
-			return die(errOut, fs, err.Error())
+			return dieUsage(errOut, fs, err.Error())
 		}
 		if err := svc.ProjectModify(ctx, bank.ProjectModifyOptions{
 			Cluster:       *cluster,
@@ -728,44 +819,52 @@ func runProject(ctx context.Context, svc *bank.Service, args []string, out, errO
 			MaxSubmitJobs: *maxSubmit,
 			GrpTRES:       *grpTRES,
 		}); err != nil {
-			return die(errOut, fs, err.Error())
+			return dieErr(errOut, err.Error())
 		}
 		return 0
 	case "delete":
 		fs := newFlagSet("sbank project delete")
-		account := fs.String("account", 'a', "null", "specify a slurm account")
-		cluster := fs.String("cluster", 'c', "null", "specify a cluster")
+		account := accountFlag(fs, "")
+		cluster := clusterFlag(fs, "")
 		parent := fs.String("parent", 0, "", "parent account (default: root)")
 		if err := fs.parse(rest, false, errOut); err != nil {
 			if errors.Is(err, errHelp) {
 				return 0
 			}
-			return die(errOut, fs, err.Error())
+			return dieUsage(errOut, fs, err.Error())
 		}
 		if err := svc.ProjectDelete(ctx, *cluster, *account, *parent); err != nil {
-			return die(errOut, fs, err.Error())
+			return dieErr(errOut, err.Error())
 		}
 		return 0
 	case "list":
 		fs := newFlagSet("sbank project list")
-		cluster := fs.String("cluster", 'c', "", "specify a cluster")
+		cluster := clusterFlag(fs, "")
 		verbose := fs.Bool("verbose", 'v', false, "verbose output")
-		format := fs.String("format", 'F', "text", "output format: text, json, or csv")
+		format := formatFlag(fs)
 		if err := fs.parse(rest, false, errOut); err != nil {
 			if errors.Is(err, errHelp) {
 				return 0
 			}
-			return die(errOut, fs, err.Error())
+			return dieUsage(errOut, fs, err.Error())
 		}
-		if err := svc.ProjectListFormatted(ctx, *cluster, *verbose, *format, out); err != nil {
-			return die(errOut, fs, err.Error())
+		fmtNorm, err := bank.ValidateOutputFormat(*format)
+		if err != nil {
+			return dieErr(errOut, err.Error())
+		}
+		rows, rawText, err := svc.ProjectList(ctx, *cluster, *verbose, fmtNorm != "text")
+		if err != nil {
+			return dieErr(errOut, err.Error())
+		}
+		if err := bank.FormatProjects(rows, rawText, fmtNorm, out); err != nil {
+			return dieErr(errOut, err.Error())
 		}
 		return 0
 	case "useradd":
 		fs := newFlagSet("sbank project useradd")
-		account := fs.String("account", 'a', "null", "specify a slurm account")
-		cluster := fs.String("cluster", 'c', "null", "specify a cluster")
-		username := fs.String("user", 'u', "null", "specify a user")
+		account := accountFlag(fs, "")
+		cluster := clusterFlag(fs, "")
+		username := userFlag(fs, "")
 		setDefault := fs.Bool("setdefault", 's', true, "toggle setting it as the DefaultAccount for the user")
 		partition := fs.String("partition", 0, "", "optional partition scope")
 		qos := fs.String("qos", 0, "", "allowed QOS list")
@@ -775,7 +874,7 @@ func runProject(ctx context.Context, svc *bank.Service, args []string, out, errO
 			if errors.Is(err, errHelp) {
 				return 0
 			}
-			return die(errOut, fs, err.Error())
+			return dieUsage(errOut, fs, err.Error())
 		}
 		if err := svc.ProjectUserAddWithOptions(ctx, bank.ProjectUserAddOptions{
 			Cluster:     *cluster,
@@ -787,68 +886,68 @@ func runProject(ctx context.Context, svc *bank.Service, args []string, out, errO
 			Fairshare:   *fairshare,
 			MaxTRESMins: *maxTRESMins,
 		}); err != nil {
-			return die(errOut, fs, err.Error())
+			return dieErr(errOut, err.Error())
 		}
 		return 0
 	case "userdel":
 		fs := newFlagSet("sbank project userdel")
-		account := fs.String("account", 'a', "null", "specify a slurm account")
-		cluster := fs.String("cluster", 'c', "null", "specify a cluster")
-		username := fs.String("user", 'u', "null", "specify a user")
+		account := accountFlag(fs, "")
+		cluster := clusterFlag(fs, "")
+		username := userFlag(fs, "")
 		if err := fs.parse(rest, false, errOut); err != nil {
 			if errors.Is(err, errHelp) {
 				return 0
 			}
-			return die(errOut, fs, err.Error())
+			return dieUsage(errOut, fs, err.Error())
 		}
 		if err := svc.ProjectUserDel(ctx, *cluster, *account, *username); err != nil {
-			return die(errOut, fs, err.Error())
+			return dieErr(errOut, err.Error())
 		}
 		return 0
 	case "expire":
 		fs := newFlagSet("sbank project expire")
-		account := fs.String("account", 'a', "null", "specify a slurm account")
-		cluster := fs.String("cluster", 'c', "null", "specify a cluster")
-		tres := fs.String("tres", 'r', "cpu", "resource to expire: cpu, gres/gpu, gres/gpu:<model>, billing, node, license/<name>, or all")
-		reason := fs.String("reason", 0, "", "optional audit log reason")
+		account := accountFlag(fs, "")
+		cluster := clusterFlag(fs, "")
+		tres := tresFlag(fs, "cpu", "resource to expire: cpu, gres/gpu, gres/gpu:<model>, billing, node, license/<name>, or all")
+		reason := reasonFlag(fs)
 		if err := fs.parse(rest, false, errOut); err != nil {
 			if errors.Is(err, errHelp) {
 				return 0
 			}
-			return die(errOut, fs, err.Error())
+			return dieUsage(errOut, fs, err.Error())
 		}
 		if err := svc.ProjectExpireWithOptions(ctx, *cluster, *account, *tres, *reason); err != nil {
-			return die(errOut, fs, err.Error())
+			return dieErr(errOut, err.Error())
 		}
 		return 0
 	case "suspend":
 		fs := newFlagSet("sbank project suspend")
-		account := fs.String("account", 'a', "null", "specify a slurm account")
-		cluster := fs.String("cluster", 'c', "null", "specify a cluster")
-		reason := fs.String("reason", 0, "", "optional audit log reason")
+		account := accountFlag(fs, "")
+		cluster := clusterFlag(fs, "")
+		reason := reasonFlag(fs)
 		if err := fs.parse(rest, false, errOut); err != nil {
 			if errors.Is(err, errHelp) {
 				return 0
 			}
-			return die(errOut, fs, err.Error())
+			return dieUsage(errOut, fs, err.Error())
 		}
 		if err := svc.ProjectSuspend(ctx, *cluster, *account, *reason); err != nil {
-			return die(errOut, fs, err.Error())
+			return dieErr(errOut, err.Error())
 		}
 		return 0
 	case "resume":
 		fs := newFlagSet("sbank project resume")
-		account := fs.String("account", 'a', "null", "specify a slurm account")
-		cluster := fs.String("cluster", 'c', "null", "specify a cluster")
-		reason := fs.String("reason", 0, "", "optional audit log reason")
+		account := accountFlag(fs, "")
+		cluster := clusterFlag(fs, "")
+		reason := reasonFlag(fs)
 		if err := fs.parse(rest, false, errOut); err != nil {
 			if errors.Is(err, errHelp) {
 				return 0
 			}
-			return die(errOut, fs, err.Error())
+			return dieUsage(errOut, fs, err.Error())
 		}
 		if err := svc.ProjectResume(ctx, *cluster, *account, *reason); err != nil {
-			return die(errOut, fs, err.Error())
+			return dieErr(errOut, err.Error())
 		}
 		return 0
 	case "coordinator":
@@ -865,44 +964,52 @@ func runProjectCoordinator(ctx context.Context, svc *bank.Service, args []string
 	switch sub {
 	case "add":
 		fs := newFlagSet("sbank project coordinator add")
-		account := fs.String("account", 'a', "null", "specify a slurm account")
-		username := fs.String("user", 'u', "null", "specify a user")
+		account := accountFlag(fs, "")
+		username := userFlag(fs, "")
 		if err := fs.parse(rest, false, errOut); err != nil {
 			if errors.Is(err, errHelp) {
 				return 0
 			}
-			return die(errOut, fs, err.Error())
+			return dieUsage(errOut, fs, err.Error())
 		}
 		if err := svc.ProjectCoordinatorAdd(ctx, *account, *username); err != nil {
-			return die(errOut, fs, err.Error())
+			return dieErr(errOut, err.Error())
 		}
 		return 0
 	case "del", "delete":
 		fs := newFlagSet("sbank project coordinator del")
-		account := fs.String("account", 'a', "null", "specify a slurm account")
-		username := fs.String("user", 'u', "null", "specify a user")
+		account := accountFlag(fs, "")
+		username := userFlag(fs, "")
 		if err := fs.parse(rest, false, errOut); err != nil {
 			if errors.Is(err, errHelp) {
 				return 0
 			}
-			return die(errOut, fs, err.Error())
+			return dieUsage(errOut, fs, err.Error())
 		}
 		if err := svc.ProjectCoordinatorDel(ctx, *account, *username); err != nil {
-			return die(errOut, fs, err.Error())
+			return dieErr(errOut, err.Error())
 		}
 		return 0
 	case "list":
 		fs := newFlagSet("sbank project coordinator list")
-		account := fs.String("account", 'a', "", "optional slurm account filter")
-		format := fs.String("format", 'F', "text", "output format: text, json, or csv")
+		account := accountFlag(fs, "optional slurm account filter")
+		format := formatFlag(fs)
 		if err := fs.parse(rest, false, errOut); err != nil {
 			if errors.Is(err, errHelp) {
 				return 0
 			}
-			return die(errOut, fs, err.Error())
+			return dieUsage(errOut, fs, err.Error())
 		}
-		if err := svc.ProjectCoordinatorList(ctx, *account, *format, out); err != nil {
-			return die(errOut, fs, err.Error())
+		fmtNorm, err := bank.ValidateOutputFormat(*format)
+		if err != nil {
+			return dieErr(errOut, err.Error())
+		}
+		rows, err := svc.ProjectCoordinators(ctx, *account)
+		if err != nil {
+			return dieErr(errOut, err.Error())
+		}
+		if err := bank.FormatCoordinators(rows, fmtNorm, out); err != nil {
+			return dieErr(errOut, err.Error())
 		}
 		return 0
 	default:
@@ -936,9 +1043,9 @@ func runUser(ctx context.Context, svc *bank.Service, args []string, out, errOut 
 		return 0
 	case "create":
 		fs := newFlagSet("sbank user create")
-		account := fs.String("account", 'a', "null", "specify a slurm account")
-		cluster := fs.String("cluster", 'c', "null", "specify a cluster")
-		username := fs.String("user", 'u', "null", "specify a user")
+		account := accountFlag(fs, "")
+		cluster := clusterFlag(fs, "")
+		username := userFlag(fs, "")
 		defaultAcct := fs.String("defaultaccount", 0, "", "default account")
 		adminLevel := fs.String("adminlevel", 0, "", "admin level: None, Operator, or Administrator")
 		qos := fs.String("qos", 0, "", "allowed QOS list")
@@ -947,7 +1054,7 @@ func runUser(ctx context.Context, svc *bank.Service, args []string, out, errOut 
 			if errors.Is(err, errHelp) {
 				return 0
 			}
-			return die(errOut, fs, err.Error())
+			return dieUsage(errOut, fs, err.Error())
 		}
 		if err := svc.UserCreateWithOptions(ctx, bank.UserCreateOptions{
 			Cluster:        *cluster,
@@ -958,29 +1065,29 @@ func runUser(ctx context.Context, svc *bank.Service, args []string, out, errOut 
 			QOS:            *qos,
 			Fairshare:      *fairshare,
 		}); err != nil {
-			return die(errOut, fs, err.Error())
+			return dieErr(errOut, err.Error())
 		}
 		return 0
 	case "delete":
 		fs := newFlagSet("sbank user delete")
-		cluster := fs.String("cluster", 'c', "null", "specify a cluster")
-		username := fs.String("user", 'u', "null", "specify a user")
-		account := fs.String("account", 'a', "", "optional account scope")
+		cluster := clusterFlag(fs, "")
+		username := userFlag(fs, "")
+		account := accountFlag(fs, "optional account scope")
 		if err := fs.parse(rest, false, errOut); err != nil {
 			if errors.Is(err, errHelp) {
 				return 0
 			}
-			return die(errOut, fs, err.Error())
+			return dieUsage(errOut, fs, err.Error())
 		}
 		if err := svc.UserDelete(ctx, *cluster, *account, *username); err != nil {
-			return die(errOut, fs, err.Error())
+			return dieErr(errOut, err.Error())
 		}
 		return 0
 	case "modify":
 		fs := newFlagSet("sbank user modify")
-		cluster := fs.String("cluster", 'c', "null", "specify a cluster")
-		username := fs.String("user", 'u', "null", "specify a user")
-		account := fs.String("account", 'a', "", "optional account scope")
+		cluster := clusterFlag(fs, "")
+		username := userFlag(fs, "")
+		account := accountFlag(fs, "optional account scope")
 		defaultAcct := fs.String("defaultaccount", 0, "", "default account")
 		adminLevel := fs.String("adminlevel", 0, "", "admin level: None, Operator, or Administrator")
 		qos := fs.String("qos", 0, "", "allowed QOS list")
@@ -993,7 +1100,7 @@ func runUser(ctx context.Context, svc *bank.Service, args []string, out, errOut 
 			if errors.Is(err, errHelp) {
 				return 0
 			}
-			return die(errOut, fs, err.Error())
+			return dieUsage(errOut, fs, err.Error())
 		}
 		if err := svc.UserModify(ctx, bank.UserModifyOptions{
 			Cluster:        *cluster,
@@ -1008,40 +1115,56 @@ func runUser(ctx context.Context, svc *bank.Service, args []string, out, errOut 
 			MaxSubmitJobs:  *maxSubmit,
 			MaxTRESMins:    *maxTRESMins,
 		}); err != nil {
-			return die(errOut, fs, err.Error())
+			return dieErr(errOut, err.Error())
 		}
 		return 0
 	case "list":
 		fs := newFlagSet("sbank user list")
-		account := fs.String("account", 'a', "", "specify a slurm account")
-		cluster := fs.String("cluster", 'c', "", "specify a cluster")
-		username := fs.String("user", 'u', "", "specify a user")
+		account := accountFlag(fs, "")
+		cluster := clusterFlag(fs, "")
+		username := userFlag(fs, "")
 		verbose := fs.Bool("verbose", 'v', false, "verbose output")
-		format := fs.String("format", 'F', "text", "output format: text, json, or csv")
+		format := formatFlag(fs)
 		if err := fs.parse(rest, false, errOut); err != nil {
 			if errors.Is(err, errHelp) {
 				return 0
 			}
-			return die(errOut, fs, err.Error())
+			return dieUsage(errOut, fs, err.Error())
 		}
-		if err := svc.UserListFormatted(ctx, *cluster, *account, *username, *verbose, *format, out); err != nil {
-			return die(errOut, fs, err.Error())
+		fmtNorm, err := bank.ValidateOutputFormat(*format)
+		if err != nil {
+			return dieErr(errOut, err.Error())
+		}
+		rows, rawText, err := svc.UserList(ctx, *cluster, *account, *username, *verbose, fmtNorm != "text")
+		if err != nil {
+			return dieErr(errOut, err.Error())
+		}
+		if err := bank.FormatUsers(rows, rawText, fmtNorm, out); err != nil {
+			return dieErr(errOut, err.Error())
 		}
 		return 0
 	case "account":
 		fs := newFlagSet("sbank user account")
-		cluster := fs.String("cluster", 'c', "", "specify a cluster")
-		username := fs.String("user", 'u', "", "specify a user")
+		cluster := clusterFlag(fs, "")
+		username := userFlag(fs, "")
 		verbose := fs.Bool("verbose", 'v', false, "verbose output")
-		format := fs.String("format", 'F', "text", "output format: text, json, or csv")
+		format := formatFlag(fs)
 		if err := fs.parse(rest, false, errOut); err != nil {
 			if errors.Is(err, errHelp) {
 				return 0
 			}
-			return die(errOut, fs, err.Error())
+			return dieUsage(errOut, fs, err.Error())
 		}
-		if err := svc.UserAccountFormatted(ctx, *cluster, *username, *verbose, *format, out); err != nil {
-			return die(errOut, fs, err.Error())
+		fmtNorm, err := bank.ValidateOutputFormat(*format)
+		if err != nil {
+			return dieErr(errOut, err.Error())
+		}
+		res, err := svc.UserAccount(ctx, *cluster, *username, *verbose && fmtNorm == "text")
+		if err != nil {
+			return dieErr(errOut, err.Error())
+		}
+		if err := bank.FormatUserAccount(res, fmtNorm, out); err != nil {
+			return dieErr(errOut, err.Error())
 		}
 		return 0
 	default:
@@ -1069,10 +1192,10 @@ func runSubmit(ctx context.Context, svc *bank.Service, args []string, out, errOu
 			if errors.Is(err, errHelp) {
 				return 0
 			}
-			return die(errOut, fs, err.Error())
+			return dieUsage(errOut, fs, err.Error())
 		}
 		if err := svc.Submit(ctx, *script, out, errOut); err != nil {
-			return die(errOut, fs, err.Error())
+			return dieErr(errOut, err.Error())
 		}
 		return 0
 	case "help":
@@ -1102,23 +1225,23 @@ func runRefund(ctx context.Context, svc *bank.Service, args []string, out, errOu
 	case "job":
 		fs := newFlagSet("sbank refund job")
 		jobIDStr := fs.String("jobid", 'j', "0", "specify a jobid")
-		account := fs.String("account", 'a', "", "specify a slurm account")
-		cluster := fs.String("cluster", 'c', "", "specify a cluster")
-		tres := fs.String("tres", 'r', "cpu", "resource to refund: cpu, gres/gpu, gres/gpu:<model>, billing, node, or license/<name>")
-		reason := fs.String("reason", 0, "", "optional audit log reason")
+		account := accountFlag(fs, "")
+		cluster := clusterFlag(fs, "")
+		tres := tresFlag(fs, "cpu", "resource to refund: cpu, gres/gpu, gres/gpu:<model>, billing, node, or license/<name>")
+		reason := reasonFlag(fs)
 		forced := fs.Bool("force", 0, false, "override duplicate refund check")
 		if err := fs.parse(rest, false, errOut); err != nil {
 			if errors.Is(err, errHelp) {
 				return 0
 			}
-			return die(errOut, fs, err.Error())
+			return dieUsage(errOut, fs, err.Error())
 		}
 		jobID, err := strconv.ParseInt(*jobIDStr, 10, 64)
 		if err != nil {
-			return die(errOut, fs, fmt.Sprintf("invalid jobid: %s", *jobIDStr))
+			return dieUsage(errOut, fs, fmt.Sprintf("invalid jobid: %s", *jobIDStr))
 		}
 		if err := svc.RefundJobWithOptions(ctx, *cluster, *account, jobID, *tres, *reason, *forced); err != nil {
-			return die(errOut, fs, err.Error())
+			return dieErr(errOut, err.Error())
 		}
 		return 0
 	default:
@@ -1143,20 +1266,20 @@ func runTransfer(ctx context.Context, svc *bank.Service, args []string, out, err
 	switch action {
 	case "default", "transfer":
 		fs := newFlagSet("sbank transfer")
-		cluster := fs.String("cluster", 'c', "null", "specify a cluster")
-		fromAcct := fs.String("from", 0, "null", "source slurm account")
-		toAcct := fs.String("to", 0, "null", "destination slurm account")
+		cluster := clusterFlag(fs, "")
+		fromAcct := fs.String("from", 0, "", "source slurm account")
+		toAcct := fs.String("to", 0, "", "destination slurm account")
 		timeStr := fs.String("time", 't', "0", "specify time in whole hours")
-		tres := fs.String("tres", 'r', "cpu", "resource to transfer")
-		reason := fs.String("reason", 0, "", "optional audit log reason")
+		tres := tresFlag(fs, "cpu", "resource to transfer")
+		reason := reasonFlag(fs)
 		if err := fs.parse(rest, false, errOut); err != nil {
 			if errors.Is(err, errHelp) {
 				return 0
 			}
-			return die(errOut, fs, err.Error())
+			return dieUsage(errOut, fs, err.Error())
 		}
 		if err := svc.Transfer(ctx, *cluster, *fromAcct, *toAcct, *timeStr, *tres, *reason); err != nil {
-			return die(errOut, fs, err.Error())
+			return dieErr(errOut, err.Error())
 		}
 		return 0
 	case "help":
@@ -1180,26 +1303,30 @@ func printAuditUsage(w io.Writer) {
 `)
 }
 
-func runAudit(args []string, out, errOut io.Writer) int {
+func runAudit(svc *bank.Service, args []string, out, errOut io.Writer) int {
 	action, rest := splitSubaction(args)
 	switch action {
 	case "default", "list":
 		fs := newFlagSet("sbank audit list")
-		cluster := fs.String("cluster", 'c', "", "filter by cluster")
-		account := fs.String("account", 'a', "", "filter by account")
-		tres := fs.String("tres", 'r', "", "filter by TRES")
+		cluster := clusterFlag(fs, "filter by cluster")
+		account := accountFlag(fs, "filter by account")
+		tres := tresFlag(fs, "", "filter by TRES")
 		op := fs.String("op", 0, "", "filter by operation (deposit, deduct, refund, expire, transfer_out, transfer_in, suspend, resume)")
 		startDate := fs.String("startdate", 's', "", "start date (yyyy-mm-dd or RFC3339)")
 		endDate := fs.String("enddate", 'e', "", "end date (yyyy-mm-dd or RFC3339)")
 		limit := fs.Int("limit", 'n', 0, "show at most the last N matching entries")
-		format := fs.String("format", 'F', "text", "output format: text, json, or csv")
+		format := formatFlag(fs)
 		if err := fs.parse(rest, false, errOut); err != nil {
 			if errors.Is(err, errHelp) {
 				return 0
 			}
-			return die(errOut, fs, err.Error())
+			return dieUsage(errOut, fs, err.Error())
 		}
-		entries, err := bank.QueryAudit(bank.AuditFilter{
+		fmtNorm, err := bank.ValidateOutputFormat(*format)
+		if err != nil {
+			return dieErr(errOut, err.Error())
+		}
+		res, err := svc.QueryAudit(bank.AuditFilter{
 			Cluster:   *cluster,
 			Account:   *account,
 			TRES:      *tres,
@@ -1209,10 +1336,13 @@ func runAudit(args []string, out, errOut io.Writer) int {
 			Limit:     int(*limit),
 		})
 		if err != nil {
-			return die(errOut, fs, err.Error())
+			return dieErr(errOut, err.Error())
 		}
-		if err := bank.FormatAudit(entries, *format, out); err != nil {
-			return die(errOut, fs, err.Error())
+		if res.SkippedLines > 0 {
+			fmt.Fprintf(errOut, "warn: skipped %d malformed or unparseable audit log line(s)\n", res.SkippedLines)
+		}
+		if err := bank.FormatAudit(res.Entries, fmtNorm, out); err != nil {
+			return dieErr(errOut, err.Error())
 		}
 		return 0
 	case "help":

@@ -1,7 +1,6 @@
 package bank
 
 import (
-	"bytes"
 	"context"
 	"strings"
 	"testing"
@@ -11,6 +10,7 @@ import (
 
 // TestMCDC_SafeAdd covers D1: left < 0 || right < 0
 func TestMCDC_SafeAdd(t *testing.T) {
+	t.Parallel()
 	if _, err := SafeAdd(-1, 5); err == nil {
 		t.Error("expected error for left < 0")
 	}
@@ -25,29 +25,32 @@ func TestMCDC_SafeAdd(t *testing.T) {
 // TestMCDC_EstimateCPUHours covers D3 (nodes<=0 && ntasks<=0) and D4 (nodes>0 && ntasks>0)
 // plus overflow checks.
 func TestMCDC_EstimateCPUHours(t *testing.T) {
-	stubCPUs := func() (int64, error) { return 8, nil }
+	t.Parallel()
+	svc, fake, _ := newFakeService()
+	fake.NodeCPUs[""] = []int64{8}
+	ctx := context.Background()
 
 	// D3: (T, T) -> error
-	if _, _, err := EstimateCPUHours(0, 0, 4, 2, stubCPUs); err == nil {
+	if _, err := svc.EstimateCPUHours(ctx, EstimateRequest{CPUsPerTask: 4, Hours: 2}); err == nil {
 		t.Error("expected error when both nodes and ntasks are 0")
 	}
 	// D3: (T, F) -> ok (ntasks only)
-	if got, _, err := EstimateCPUHours(0, 4, 2, 3, stubCPUs); err != nil || got != 24 {
-		t.Errorf("got %d, %v; want 24", got, err)
+	if res, err := svc.EstimateCPUHours(ctx, EstimateRequest{Tasks: 4, CPUsPerTask: 2, Hours: 3}); err != nil || res.Hours != 24 {
+		t.Errorf("got %+v, %v; want 24", res, err)
 	}
 	// D3: (F, T) -> ok (nodes only)
-	if got, _, err := EstimateCPUHours(2, 0, 4, 3, stubCPUs); err != nil || got != 24 {
-		t.Errorf("got %d, %v; want 24", got, err)
+	if res, err := svc.EstimateCPUHours(ctx, EstimateRequest{Nodes: 2, CPUsPerTask: 4, Hours: 3}); err != nil || res.Hours != 24 {
+		t.Errorf("got %+v, %v; want 24", res, err)
 	}
 	// D4: (T, T) -> error (both nodes and ntasks > 0)
-	if _, _, err := EstimateCPUHours(2, 4, 0, 1, stubCPUs); err == nil {
+	if _, err := svc.EstimateCPUHours(ctx, EstimateRequest{Nodes: 2, Tasks: 4, Hours: 1}); err == nil {
 		t.Error("expected error when both nodes and ntasks > 0")
 	}
 	// Overflow protection
-	if _, _, err := EstimateCPUHours(0, MaxInt, 2, 1, stubCPUs); err == nil {
+	if _, err := svc.EstimateCPUHours(ctx, EstimateRequest{Tasks: MaxInt, CPUsPerTask: 2, Hours: 1}); err == nil {
 		t.Error("expected overflow error for ntasks*cores")
 	}
-	if _, _, err := EstimateCPUHours(MaxInt, 0, 2, 1, stubCPUs); err == nil {
+	if _, err := svc.EstimateCPUHours(ctx, EstimateRequest{Nodes: MaxInt, CPUsPerTask: 2, Hours: 1}); err == nil {
 		t.Error("expected overflow error for nodes*cores")
 	}
 }
@@ -55,7 +58,7 @@ func TestMCDC_EstimateCPUHours(t *testing.T) {
 // TestMCDC_ParseSbatch covers D5 (#SBATCH prefix/len/space-or-tab) and D6 (blank/comment/body)
 // plus unknown boolean flags preceding known flags.
 func TestMCDC_ParseSbatch(t *testing.T) {
-	// D5: space vs tab vs non-whitespace vs exact len 7 vs other comment
+	t.Parallel()
 	script := "#!/bin/bash\n" +
 		"#OTHER -t 99:00:00\n" +
 		"#SBATCH\n" +
@@ -76,42 +79,33 @@ func TestMCDC_ParseSbatch(t *testing.T) {
 	}
 }
 
-// TestMCDC_ParseCPULimit covers D8: field == "" || field == "-1"
-func TestMCDC_ParseCPULimit(t *testing.T) {
-	if _, set, err := parseCPULimit(""); err != nil || set {
-		t.Errorf("empty field: set=%v err=%v", set, err)
+// TestMCDC_ParseLimitField covers D8: field == "" || field == "-1"
+func TestMCDC_ParseLimitField(t *testing.T) {
+	t.Parallel()
+	if lim, err := ParseLimitField("", "CPU limit"); err != nil || lim.Set {
+		t.Errorf("empty field: set=%v err=%v", lim.Set, err)
 	}
-	if _, set, err := parseCPULimit("-1"); err != nil || set {
-		t.Errorf("-1 field: set=%v err=%v", set, err)
+	if lim, err := ParseLimitField("-1", "CPU limit"); err != nil || lim.Set {
+		t.Errorf("-1 field: set=%v err=%v", lim.Set, err)
 	}
-	if v, set, err := parseCPULimit("120"); err != nil || !set || v != 120 {
-		t.Errorf("120 field: v=%d set=%v err=%v", v, set, err)
+	if lim, err := ParseLimitField("120", "CPU limit"); err != nil || !lim.Set || lim.Mins != 120 {
+		t.Errorf("120 field: lim=%+v err=%v", lim, err)
 	}
 }
 
 // TestMCDC_AssociationAndShareFiltering covers D7 and D9
 func TestMCDC_AssociationAndShareFiltering(t *testing.T) {
-	svc := &Service{
-		Slurm: &slurm.Client{
-			Runner: &fakeRunner{fn: func(name string, args []string) (string, error) {
-				switch name {
-				case "sacctmgr":
-					return "short|line\n" +
-						"acct|alice||root|10|60|gres/gpu=60\n" +
-						"acct||gpu-part|root|11|60|gres/gpu=60\n" +
-						"acct|||root|42|600|gres/gpu=120\n", nil
-				case "sshare":
-					return "CLUSTER: c1\n" +
-						"43||gres/gpu=999|gres/gpu=10|gres/gpu=5\n" +
-						"42|alice|gres/gpu=120|gres/gpu=10|gres/gpu=5\n" +
-						"42||gres/gpu=120|gres/gpu=10|gres/gpu=5\n", nil
-				}
-				return "", nil
-			}},
-			Sacctmgr: "sacctmgr",
-			Sshare:   "sshare",
-		},
-	}
+	t.Parallel()
+	svc, fake, _ := newFakeService()
+	fake.AddAccount("c1", &slurm.FakeAccount{
+		Name:        "acct",
+		ParentName:  "root",
+		AssocID:     42,
+		CPULimit:    "600",
+		TRESLimits:  map[string]string{"gres/gpu": "120"},
+		TRESRawMins: map[string]int64{"gres/gpu": 10},
+		TRESRunMins: map[string]int64{"gres/gpu": 5},
+	})
 
 	rec, err := svc.readAccountRecord(context.Background(), "c1", "acct")
 	if err != nil {
@@ -121,19 +115,19 @@ func TestMCDC_AssociationAndShareFiltering(t *testing.T) {
 		t.Fatalf("AssocID = %d, want 42", rec.AssocID)
 	}
 
-	st, err := svc.readTRESShareState(context.Background(), "c1", rec, "gres/gpu")
+	st, err := svc.readTRESShareState(context.Background(), "c1", rec, TRESGPU)
 	if err != nil {
-		t.Fatalf("readGPUShareState failed: %v", err)
+		t.Fatalf("readTRESShareState failed: %v", err)
 	}
 	if !st.LimitSet || st.Limit != 120 || st.Used != 10 || st.Run != 5 || st.Committed != 17 {
-		t.Fatalf("unexpected gpuShareState: %+v", st)
+		t.Fatalf("unexpected tresShareState: %+v", st)
 	}
 }
 
 // TestMCDC_BalanceStatementConflicts covers D11 (!showAllUsers && showAllAccs) and -b conflicts
 func TestMCDC_BalanceStatementConflicts(t *testing.T) {
-	svc := &Service{Slurm: &slurm.Client{Runner: &fakeRunner{fn: func(string, []string) (string, error) { return "", nil }}}}
-	var buf bytes.Buffer
+	t.Parallel()
+	svc, _, _ := newFakeService()
 	ctx := context.Background()
 
 	cases := []struct {
@@ -147,7 +141,7 @@ func TestMCDC_BalanceStatementConflicts(t *testing.T) {
 		{"bad date", StatementOptions{Cluster: "c1", StartDate: "not-a-date"}},
 	}
 	for _, tc := range cases {
-		if err := svc.BalanceStatement(ctx, tc.opts, &buf); err == nil {
+		if _, err := svc.BalanceStatement(ctx, tc.opts); err == nil {
 			t.Errorf("%s: expected error", tc.name)
 		}
 	}
@@ -155,14 +149,10 @@ func TestMCDC_BalanceStatementConflicts(t *testing.T) {
 
 // TestMCDC_ClusterCPUPerNode covers D12 (!found || (min && n < best) || (!min && n > best))
 func TestMCDC_ClusterCPUPerNode(t *testing.T) {
-	svc := &Service{
-		Slurm: &slurm.Client{
-			Runner: &fakeRunner{fn: func(string, []string) (string, error) {
-				return "CLUSTER: c1\n32 batch\n16+ debug\n64 highmem\n8+ low\n", nil
-			}},
-			Sinfo: "sinfo",
-		},
-	}
+	t.Parallel()
+	svc, fake, _ := newFakeService()
+	fake.NodeCPUs["c1"] = []int64{32, 16, 64, 8}
+
 	maxVal, err := svc.ClusterCPUPerNode(context.Background(), "c1", false)
 	if err != nil || maxVal != 64 {
 		t.Errorf("max = %d, %v; want 64", maxVal, err)
@@ -173,13 +163,14 @@ func TestMCDC_ClusterCPUPerNode(t *testing.T) {
 	}
 }
 
-// TestMCDC_RequireFlag covers D13 (val == "" || val == "null")
+// TestMCDC_RequireFlag verifies empty and invalid identifiers are rejected.
 func TestMCDC_RequireFlag(t *testing.T) {
+	t.Parallel()
 	if err := requireFlag("", "cluster"); err == nil {
 		t.Error("expected error for empty")
 	}
-	if err := requireFlag("null", "cluster"); err == nil {
-		t.Error("expected error for null")
+	if err := requireFlag("-evil", "cluster"); err == nil {
+		t.Error("expected error for leading dash")
 	}
 	if err := requireFlag("c1", "cluster"); err != nil {
 		t.Errorf("unexpected error for valid value: %v", err)
@@ -188,6 +179,7 @@ func TestMCDC_RequireFlag(t *testing.T) {
 
 // TestMCDC_ValidateIdentifierControlChars verifies control chars are rejected
 func TestMCDC_ValidateIdentifierControlChars(t *testing.T) {
+	t.Parallel()
 	for _, bad := range []string{"acct\x00name", "acct\x1bname", "acct\x7fname"} {
 		if err := ValidateIdentifier(bad, "account"); err == nil {
 			t.Errorf("ValidateIdentifier(%q) expected error", bad)
@@ -197,6 +189,7 @@ func TestMCDC_ValidateIdentifierControlChars(t *testing.T) {
 
 // TestMCDC_ParseSlurmTimeOverflow verifies int64 overflow is rejected cleanly
 func TestMCDC_ParseSlurmTimeOverflow(t *testing.T) {
+	t.Parallel()
 	for _, bad := range []string{
 		"999999999999999-00:00:00",
 		"9223372036854775807",

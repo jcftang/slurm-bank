@@ -84,14 +84,7 @@ func ParseSlurmTimeToHours(s string) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	if totalSecs > MaxInt-1800 {
-		return 0, fmt.Errorf("time value overflows safe range: %s", s)
-	}
-	wallHours := (totalSecs + 1800) / 3600
-	if wallHours == 0 {
-		return 1, nil
-	}
-	return wallHours, nil
+	return roundSecsToHours(totalSecs, "time value overflows safe range: "+s)
 }
 
 func safeMul(a, b int64) (int64, error) {
@@ -102,56 +95,4 @@ func safeMul(a, b int64) (int64, error) {
 		return 0, fmt.Errorf("estimated CPU hours overflow safe integer range")
 	}
 	return a * b, nil
-}
-
-// EstimateCPUHours computes estimated CPU hours for a job given either nodes or ntasks.
-// Returns (cpuHours, optionalWarning, error).
-func EstimateCPUHours(nodes, ntasks, cores, hours int64, getCPUsPerNode func() (int64, error)) (int64, string, error) {
-	if ntasks < 0 {
-		return 0, "", fmt.Errorf("ntasks must be greater than 0")
-	}
-	if nodes < 0 {
-		return 0, "", fmt.Errorf("nodes must be greater than 0")
-	}
-	if cores < 0 {
-		return 0, "", fmt.Errorf("cores must be greater than 0")
-	}
-	if nodes <= 0 && ntasks <= 0 {
-		return 0, "", fmt.Errorf("Please specify either --nodes or --ntasks")
-	}
-	if nodes > 0 && ntasks > 0 {
-		return 0, "", fmt.Errorf("Cannot specify both --nodes and --ntasks")
-	}
-	if hours <= 0 {
-		return 0, "", fmt.Errorf("time must be greater than 0")
-	}
-
-	if ntasks > 0 {
-		total := ntasks
-		if cores > 0 {
-			var err error
-			total, err = safeMul(total, cores)
-			if err != nil {
-				return 0, "", err
-			}
-		}
-		res, err := safeMul(total, hours)
-		return res, "", err
-	}
-
-	var warn string
-	if cores <= 0 {
-		discovered, err := getCPUsPerNode()
-		if err != nil {
-			return 0, "", fmt.Errorf("failed to determine cores per node: %w", err)
-		}
-		cores = discovered
-		warn = fmt.Sprintf("no cores-per-node specified - estimating %d", cores)
-	}
-	total, err := safeMul(nodes, cores)
-	if err != nil {
-		return 0, "", err
-	}
-	res, err := safeMul(total, hours)
-	return res, warn, err
 }

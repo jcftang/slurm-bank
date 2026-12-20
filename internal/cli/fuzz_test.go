@@ -5,7 +5,23 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/jcftang/slurm-bank/internal/bank"
+	"github.com/jcftang/slurm-bank/internal/slurm"
 )
+
+func newFuzzService() *bank.Service {
+	fake := slurm.NewFakeSlurm()
+	fake.LocalClusterName = "c1"
+	return &bank.Service{
+		Backend: fake,
+		Locker:  bank.NewMemoryLocker(),
+		Audit:   bank.NewMemoryAuditLedger(),
+		Clock:   bank.NewFixedClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)),
+		Host:    bank.NewStaticHostInfo("fuzz", "fuzz", "fuzzhost"),
+	}
+}
 
 func FuzzCLIDispatch(f *testing.F) {
 	f.Add("deposit -c c1 -a a1 -t 1")
@@ -20,7 +36,7 @@ func FuzzCLIDispatch(f *testing.F) {
 	f.Fuzz(func(t *testing.T, raw string) {
 		args := strings.Fields(raw)
 		var out, errOut bytes.Buffer
-		svc := newTestService()
+		svc := newFuzzService()
 		_ = MainWithService(context.Background(), args, svc, &out, &errOut)
 	})
 }

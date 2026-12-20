@@ -4,107 +4,108 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/jcftang/slurm-bank/internal/slurm"
 )
 
-type policyFields struct {
-	Parent         string
-	Org            string
-	Description    string
-	Partition      string
-	DefaultAccount string
-	AdminLevel     string
-	QOS            string
-	DefaultQOS     string
-	Fairshare      string
-	MaxJobs        string
-	MaxSubmitJobs  string
-	GrpTRES        string
-	MaxTRESMins    string
+// Type aliases re-exported from internal/slurm to avoid duplicate row structs.
+type (
+	CoordinatorRow = slurm.CoordinatorRow
+	ProjectRow     = slurm.ProjectRow
+	UserRow        = slurm.UserRow
+)
+
+// UserAccountResult holds a user's default account query result.
+type UserAccountResult struct {
+	User           string `json:"user"`
+	Cluster        string `json:"cluster"`
+	DefaultAccount string `json:"default_account"`
+	RawText        string `json:"-"`
 }
 
-func appendPolicyArgs(args []string, p policyFields) ([]string, error) {
+func validateAndBuildPolicy(p slurm.PolicyFields) (slurm.PolicyFields, bool, error) {
+	hasAny := false
 	if p.Parent != "" {
 		if err := ValidateIdentifier(p.Parent, "parent account"); err != nil {
-			return nil, err
+			return p, false, err
 		}
-		args = append(args, "Parent="+p.Parent)
+		hasAny = true
 	}
 	if p.Org != "" {
 		if err := ValidateFreeText(p.Org, "organization"); err != nil {
-			return nil, err
+			return p, false, err
 		}
-		args = append(args, "Organization="+p.Org)
+		hasAny = true
 	}
 	if p.Description != "" {
 		if err := ValidateFreeText(p.Description, "description"); err != nil {
-			return nil, err
+			return p, false, err
 		}
-		args = append(args, "Description="+p.Description)
+		hasAny = true
 	}
 	if p.Partition != "" {
 		if err := ValidateIdentifier(p.Partition, "partition"); err != nil {
-			return nil, err
+			return p, false, err
 		}
-		args = append(args, "partition="+p.Partition)
+		hasAny = true
 	}
 	if p.DefaultAccount != "" {
 		if err := ValidateIdentifier(p.DefaultAccount, "default account"); err != nil {
-			return nil, err
+			return p, false, err
 		}
-		args = append(args, "DefaultAccount="+p.DefaultAccount)
+		hasAny = true
 	}
 	if p.AdminLevel != "" {
 		if err := ValidateAdminLevel(p.AdminLevel); err != nil {
-			return nil, err
+			return p, false, err
 		}
-		args = append(args, "AdminLevel="+p.AdminLevel)
+		hasAny = true
 	}
 	if p.QOS != "" {
 		if err := ValidateSlurmList(p.QOS, "QOS"); err != nil {
-			return nil, err
+			return p, false, err
 		}
-		args = append(args, "QOS="+p.QOS)
+		hasAny = true
 	}
 	if p.DefaultQOS != "" {
 		if err := ValidateIdentifier(p.DefaultQOS, "default QOS"); err != nil {
-			return nil, err
+			return p, false, err
 		}
-		args = append(args, "DefaultQOS="+p.DefaultQOS)
+		hasAny = true
 	}
 	if p.Fairshare != "" {
 		if err := ValidateFairshare(p.Fairshare); err != nil {
-			return nil, err
+			return p, false, err
 		}
-		args = append(args, "Fairshare="+p.Fairshare)
+		hasAny = true
 	}
 	if p.MaxJobs != "" {
 		if err := ValidateLimitInt(p.MaxJobs, "MaxJobs"); err != nil {
-			return nil, err
+			return p, false, err
 		}
-		args = append(args, "MaxJobs="+p.MaxJobs)
+		hasAny = true
 	}
 	if p.MaxSubmitJobs != "" {
 		if err := ValidateLimitInt(p.MaxSubmitJobs, "MaxSubmitJobs"); err != nil {
-			return nil, err
+			return p, false, err
 		}
-		args = append(args, "MaxSubmitJobs="+p.MaxSubmitJobs)
+		hasAny = true
 	}
 	if p.GrpTRES != "" {
 		if err := ValidateTRESSpec(p.GrpTRES, "GrpTRES"); err != nil {
-			return nil, err
+			return p, false, err
 		}
-		args = append(args, "GrpTRES="+p.GrpTRES)
+		hasAny = true
 	}
 	if p.MaxTRESMins != "" {
 		if err := ValidateTRESSpec(p.MaxTRESMins, "MaxTRESMins"); err != nil {
-			return nil, err
+			return p, false, err
 		}
-		args = append(args, "MaxTRESMins="+p.MaxTRESMins)
+		hasAny = true
 	}
-	return args, nil
+	return p, hasAny, nil
 }
 
 // ProjectCreateOptions configures sbank project create.
@@ -119,16 +120,8 @@ type ProjectCreateOptions struct {
 	Fairshare   string
 }
 
-// ProjectCreate creates a Slurm account under parent=root with GrpCPUMins=0.
-func (s *Service) ProjectCreate(ctx context.Context, cluster, account string) error {
-	return s.ProjectCreateWithOptions(ctx, ProjectCreateOptions{
-		Cluster: cluster,
-		Account: account,
-	})
-}
-
-// ProjectCreateWithOptions creates a Slurm account with optional hierarchy/policy metadata.
-func (s *Service) ProjectCreateWithOptions(ctx context.Context, opts ProjectCreateOptions) error {
+// ProjectCreate creates a Slurm account with optional hierarchy/policy metadata.
+func (s *Service) ProjectCreate(ctx context.Context, opts ProjectCreateOptions) error {
 	if err := requireClusterAndAccount(opts.Cluster, opts.Account); err != nil {
 		return err
 	}
@@ -138,11 +131,7 @@ func (s *Service) ProjectCreateWithOptions(ctx context.Context, opts ProjectCrea
 	} else if err := ValidateIdentifier(parent, "parent account"); err != nil {
 		return err
 	}
-	args := []string{
-		"-i", "add", "account", opts.Account,
-		"cluster=" + opts.Cluster, "parent=" + parent, "GrpCPUMins=0",
-	}
-	args, err := appendPolicyArgs(args, policyFields{
+	policy, _, err := validateAndBuildPolicy(slurm.PolicyFields{
 		Org:         opts.Org,
 		Description: opts.Description,
 		QOS:         opts.QOS,
@@ -152,8 +141,12 @@ func (s *Service) ProjectCreateWithOptions(ctx context.Context, opts ProjectCrea
 	if err != nil {
 		return err
 	}
-	_, _, err = s.Slurm.RunSacctmgr(ctx, args...)
-	return err
+	return s.backend().CreateAccount(ctx, slurm.CreateAccountOptions{
+		Cluster: opts.Cluster,
+		Account: opts.Account,
+		Parent:  parent,
+		Policy:  policy,
+	})
 }
 
 // ProjectModifyOptions configures sbank project modify.
@@ -176,7 +169,7 @@ func (s *Service) ProjectModify(ctx context.Context, opts ProjectModifyOptions) 
 	if err := requireClusterAndAccount(opts.Cluster, opts.Account); err != nil {
 		return err
 	}
-	setArgs, err := appendPolicyArgs(nil, policyFields{
+	policy, hasAny, err := validateAndBuildPolicy(slurm.PolicyFields{
 		Parent:        opts.Parent,
 		Org:           opts.Org,
 		Description:   opts.Description,
@@ -190,55 +183,45 @@ func (s *Service) ProjectModify(ctx context.Context, opts ProjectModifyOptions) 
 	if err != nil {
 		return err
 	}
-	if len(setArgs) == 0 {
+	if !hasAny {
 		return fmt.Errorf("no modification fields specified")
 	}
-	args := []string{"-i", "modify", "account", "where", "account=" + opts.Account, "cluster=" + opts.Cluster, "set"}
-	args = append(args, setArgs...)
-	_, _, err = s.Slurm.RunSacctmgr(ctx, args...)
-	return err
+	return s.backend().ModifyAccount(ctx, slurm.ModifyAccountOptions{
+		Cluster: opts.Cluster,
+		Account: opts.Account,
+		Policy:  policy,
+	})
 }
 
 // ProjectSuspend freezes an account (MaxSubmitJobs=0) without wiping its balance.
 func (s *Service) ProjectSuspend(ctx context.Context, cluster, account, reason string) error {
-	return s.projectSetSubmitHold(ctx, cluster, account, "0", "suspend", reason)
+	return s.projectSetSubmitHold(ctx, cluster, account, 0, "suspend", reason)
 }
 
 // ProjectResume unfreezes a suspended account (MaxSubmitJobs=-1).
 func (s *Service) ProjectResume(ctx context.Context, cluster, account, reason string) error {
-	return s.projectSetSubmitHold(ctx, cluster, account, "-1", "resume", reason)
+	return s.projectSetSubmitHold(ctx, cluster, account, -1, "resume", reason)
 }
 
-func (s *Service) projectSetSubmitHold(ctx context.Context, cluster, account, maxSubmit, op, reason string) error {
+func (s *Service) projectSetSubmitHold(ctx context.Context, cluster, account string, maxSubmit int, op, reason string) error {
 	if err := requireClusterAndAccount(cluster, account); err != nil {
 		return err
 	}
-	if err := verifyAuditWritable(); err != nil {
-		return err
-	}
-	lock, err := AcquireAccountLock(cluster, account)
-	if err != nil {
-		return err
-	}
-	defer lock.Release()
-
-	rec, err := s.readAccountRecord(ctx, cluster, account)
-	if err != nil {
-		return err
-	}
-	if _, _, err := s.Slurm.RunSacctmgr(ctx,
-		"-i", "modify", "account",
-		"where", "account="+rec.Name, "cluster="+cluster,
-		"set", "MaxSubmitJobs="+maxSubmit,
-	); err != nil {
-		return err
-	}
-	return recordAudit(AuditEntry{
-		Op:      op,
-		Cluster: cluster,
-		Account: rec.Name,
-		TRES:    "all",
-		Reason:  reason,
+	return s.withLockedAudit(ctx, cluster, []string{account}, func(record func(AuditEntry) error) error {
+		rec, err := s.readAccountRecord(ctx, cluster, account)
+		if err != nil {
+			return err
+		}
+		if err := s.backend().SetSubmitHold(ctx, cluster, rec.Name, maxSubmit); err != nil {
+			return err
+		}
+		return record(AuditEntry{
+			Op:      op,
+			Cluster: cluster,
+			Account: rec.Name,
+			TRES:    "all",
+			Reason:  reason,
+		})
 	})
 }
 
@@ -250,11 +233,7 @@ func (s *Service) ProjectCoordinatorAdd(ctx context.Context, account, username s
 	if err := requireFlag(username, "user"); err != nil {
 		return err
 	}
-	_, _, err := s.Slurm.RunSacctmgr(ctx,
-		"-i", "add", "coordinator",
-		"account="+account, "names="+username,
-	)
-	return err
+	return s.backend().AddCoordinator(ctx, account, username)
 }
 
 // ProjectCoordinatorDel removes a user as coordinator for an account.
@@ -265,78 +244,24 @@ func (s *Service) ProjectCoordinatorDel(ctx context.Context, account, username s
 	if err := requireFlag(username, "user"); err != nil {
 		return err
 	}
-	_, _, err := s.Slurm.RunSacctmgr(ctx,
-		"-i", "delete", "coordinator",
-		"account="+account, "names="+username,
-	)
-	return err
+	return s.backend().DeleteCoordinator(ctx, account, username)
 }
 
-// CoordinatorRow describes an account's coordinators.
-type CoordinatorRow struct {
-	Account      string   `json:"account"`
-	Coordinators []string `json:"coordinators"`
-}
-
-// ProjectCoordinatorList lists coordinators for one or all accounts.
-func (s *Service) ProjectCoordinatorList(ctx context.Context, account, format string, out io.Writer) error {
-	format, err := ValidateOutputFormat(format)
-	if err != nil {
-		return err
-	}
-	args := []string{"-nP", "list", "accounts", "withcoordinator", "format=Account,Coordinators"}
+// ProjectCoordinators lists coordinators for one or all accounts.
+func (s *Service) ProjectCoordinators(ctx context.Context, account string) ([]CoordinatorRow, error) {
 	if account != "" {
 		if err := ValidateIdentifier(account, "account"); err != nil {
-			return err
+			return nil, err
 		}
-		args = append(args, "names="+account)
 	}
-	raw, _, err := s.Slurm.RunSacctmgr(ctx, args...)
+	rows, err := s.backend().ListCoordinators(ctx, account)
 	if err != nil {
-		return err
-	}
-	var rows []CoordinatorRow
-	for _, line := range strings.Split(string(raw), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		parts := strings.Split(line, "|")
-		if len(parts) < 2 || parts[0] == "" {
-			continue
-		}
-		var coords []string
-		for _, c := range strings.Split(parts[1], ",") {
-			c = strings.TrimSpace(c)
-			if c != "" {
-				coords = append(coords, c)
-			}
-		}
-		if coords == nil {
-			coords = []string{}
-		}
-		rows = append(rows, CoordinatorRow{Account: parts[0], Coordinators: coords})
+		return nil, err
 	}
 	if rows == nil {
 		rows = []CoordinatorRow{}
 	}
-	switch format {
-	case "json":
-		return writeJSON(out, rows)
-	case "csv":
-		csvRows := make([][]string, 0, len(rows))
-		for _, r := range rows {
-			csvRows = append(csvRows, []string{r.Account, strings.Join(r.Coordinators, ",")})
-		}
-		return writeCSV(out, []string{"account", "coordinators"}, csvRows)
-	default:
-		fmt.Fprintf(out, "%-20s %s\n", "Account", "Coordinators")
-		fmt.Fprintf(out, "%s\n", strings.Repeat("-", 50))
-		for _, r := range rows {
-			fmt.Fprintf(out, "%-20s %s\n", r.Account, strings.Join(r.Coordinators, ","))
-		}
-		return nil
-	}
+	return rows, nil
 }
 
 // ProjectDelete deletes a Slurm account under parent (defaults to "root").
@@ -349,98 +274,24 @@ func (s *Service) ProjectDelete(ctx context.Context, cluster, account, parent st
 	} else if err := ValidateIdentifier(parent, "parent account"); err != nil {
 		return err
 	}
-	_, _, err := s.Slurm.RunSacctmgr(ctx,
-		"-i", "delete", "account", account,
-		"cluster="+cluster, "parent="+parent,
-	)
-	return err
+	return s.backend().DeleteAccount(ctx, cluster, account, parent)
 }
 
-// ProjectListFormatted lists unique cluster/account associations with format selection.
-func (s *Service) ProjectListFormatted(ctx context.Context, cluster string, verbose bool, format string, out io.Writer) error {
-	format, err := ValidateOutputFormat(format)
-	if err != nil {
-		return err
-	}
+// ProjectList returns unique cluster/account associations (and raw text when pipeFormat is false).
+func (s *Service) ProjectList(ctx context.Context, cluster string, verbose, pipeFormat bool) ([]ProjectRow, string, error) {
 	if cluster != "" {
 		if err := ValidateIdentifier(cluster, "cluster"); err != nil {
-			return err
+			return nil, "", err
 		}
 	}
-	if format == "text" {
-		var args []string
-		if !verbose {
-			args = append(args, "-n")
-		}
-		args = append(args, "list", "associations", "format=cluster%30,account%30")
-		if cluster != "" {
-			args = append(args, "cluster="+cluster)
-		}
-		raw, _, err := s.Slurm.RunSacctmgr(ctx, args...)
-		if err != nil {
-			return err
-		}
-		seen := make(map[string]bool)
-		var lines []string
-		for _, line := range strings.Split(string(raw), "\n") {
-			line = strings.TrimRight(line, "\r")
-			if line == "" || seen[line] {
-				continue
-			}
-			seen[line] = true
-			lines = append(lines, line)
-		}
-		sort.Strings(lines)
-		for _, line := range lines {
-			fmt.Fprintln(out, line)
-		}
-		return nil
-	}
-
-	args := []string{"-nP", "list", "associations", "format=cluster,account"}
-	if cluster != "" {
-		args = append(args, "cluster="+cluster)
-	}
-	raw, _, err := s.Slurm.RunSacctmgr(ctx, args...)
+	rows, rawText, err := s.backend().ListAccounts(ctx, cluster, verbose, pipeFormat)
 	if err != nil {
-		return err
+		return nil, "", err
 	}
-	type projectRow struct {
-		Cluster string `json:"cluster"`
-		Account string `json:"account"`
+	if rows == nil {
+		rows = []ProjectRow{}
 	}
-	seen := make(map[string]bool)
-	rows := []projectRow{}
-	for _, line := range strings.Split(string(raw), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		parts := strings.Split(line, "|")
-		if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
-			continue
-		}
-		key := parts[0] + "|" + parts[1]
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
-		rows = append(rows, projectRow{Cluster: parts[0], Account: parts[1]})
-	}
-	sort.Slice(rows, func(i, j int) bool {
-		if rows[i].Cluster != rows[j].Cluster {
-			return rows[i].Cluster < rows[j].Cluster
-		}
-		return rows[i].Account < rows[j].Account
-	})
-	if format == "json" {
-		return writeJSON(out, rows)
-	}
-	csvRows := make([][]string, 0, len(rows))
-	for _, r := range rows {
-		csvRows = append(csvRows, []string{r.Cluster, r.Account})
-	}
-	return writeCSV(out, []string{"cluster", "account"}, csvRows)
+	return rows, rawText, nil
 }
 
 // ProjectUserAddOptions configures sbank project useradd.
@@ -463,11 +314,7 @@ func (s *Service) ProjectUserAddWithOptions(ctx context.Context, opts ProjectUse
 	if err := requireFlag(opts.Username, "user"); err != nil {
 		return err
 	}
-	args := []string{
-		"-i", "add", "user", opts.Username,
-		"account=" + opts.Account, "cluster=" + opts.Cluster,
-	}
-	args, err := appendPolicyArgs(args, policyFields{
+	policy, _, err := validateAndBuildPolicy(slurm.PolicyFields{
 		Partition:   opts.Partition,
 		QOS:         opts.QOS,
 		Fairshare:   opts.Fairshare,
@@ -476,18 +323,13 @@ func (s *Service) ProjectUserAddWithOptions(ctx context.Context, opts ProjectUse
 	if err != nil {
 		return err
 	}
-	if _, _, err := s.Slurm.RunSacctmgr(ctx, args...); err != nil {
-		return err
-	}
-	if opts.SetDefault {
-		_, _, err := s.Slurm.RunSacctmgr(ctx,
-			"-i", "update", "users",
-			"set", "DefaultAccount="+opts.Account,
-			"where", "user="+opts.Username, "cluster="+opts.Cluster,
-		)
-		return err
-	}
-	return nil
+	return s.backend().AddProjectUser(ctx, slurm.AddProjectUserOptions{
+		Cluster:    opts.Cluster,
+		Account:    opts.Account,
+		Username:   opts.Username,
+		SetDefault: opts.SetDefault,
+		Policy:     policy,
+	})
 }
 
 // ProjectUserDel removes a user association from an account.
@@ -501,23 +343,19 @@ func (s *Service) ProjectUserDel(ctx context.Context, cluster, account, username
 	if err := requireFlag(username, "user"); err != nil {
 		return err
 	}
-	_, _, err := s.Slurm.RunSacctmgr(ctx,
-		"-i", "delete", "user", username,
-		"account="+account, "cluster="+cluster,
-	)
-	return err
+	return s.backend().DeleteProjectUser(ctx, cluster, account, username)
 }
 
-func recordExpireAudit(cluster, account, tres string, beforeMins int64, reason string) error {
+func recordExpireEntry(record func(AuditEntry) error, cluster, account string, t TRES, beforeMins int64, reason string) error {
 	var deltaHrs int64
 	if beforeMins > 0 {
 		deltaHrs = -minsToHrs(beforeMins)
 	}
-	return recordAudit(AuditEntry{
+	return record(AuditEntry{
 		Op:         "expire",
 		Cluster:    cluster,
 		Account:    account,
-		TRES:       tres,
+		TRES:       t.String(),
 		DeltaHours: deltaHrs,
 		BeforeMins: beforeMins,
 		AfterMins:  0,
@@ -533,131 +371,100 @@ func (s *Service) ProjectExpireWithOptions(ctx context.Context, cluster, account
 	if tres == "" {
 		tres = "cpu"
 	}
+	var targetTRES TRES
 	if tres != "all" {
-		if err := ValidateTRES(tres); err != nil {
-			return err
-		}
-	}
-	if err := verifyAuditWritable(); err != nil {
-		return err
-	}
-
-	lock, err := AcquireAccountLock(cluster, account)
-	if err != nil {
-		return err
-	}
-	defer lock.Release()
-
-	rec, err := s.readAccountRecord(ctx, cluster, account)
-	if err != nil {
-		return err
-	}
-
-	switch tres {
-	case "cpu":
-		beforeMins, set, err := parseCPULimit(rec.CPUField)
+		var err error
+		targetTRES, err = ParseTRES(tres)
 		if err != nil {
 			return err
 		}
-		if !set {
-			beforeMins = -1
-		}
-		if _, _, err := s.Slurm.RunSacctmgr(ctx,
-			"-i", "modify", "account",
-			"account="+rec.Name,
-			"set", "GrpCPUMins=0",
-			"where", "cluster="+cluster,
-		); err != nil {
-			return err
-		}
-		if err := s.verifyCPULimitWritten(ctx, cluster, account, 0); err != nil {
-			return err
-		}
-		return recordExpireAudit(cluster, rec.Name, "cpu", beforeMins, reason)
+	}
 
-	case "all":
-		beforeCPU, set, err := parseCPULimit(rec.CPUField)
+	return s.withLockedAudit(ctx, cluster, []string{account}, func(record func(AuditEntry) error) error {
+		rec, err := s.readAccountRecord(ctx, cluster, account)
 		if err != nil {
 			return err
 		}
-		if !set {
-			beforeCPU = -1
+
+		type expireTarget struct {
+			tres       TRES
+			beforeMins int64
 		}
-		setArgs := []string{"GrpCPUMins=0"}
-		type tresBefore struct {
-			name string
-			mins int64
-		}
-		var tresZero []string
-		var zeroedTRES []tresBefore
-		for _, item := range strings.Split(rec.TRESField, ",") {
-			item = strings.TrimSpace(item)
-			if item == "" {
-				continue
+		var targets []expireTarget
+
+		if tres == "all" {
+			cpuLim, err := accountLimit(rec, TRESCPU)
+			if err != nil {
+				return err
 			}
-			k, v, ok := strings.Cut(item, "=")
-			if !ok || v == "" || v == "-1" || k == "cpu" {
-				continue
+			beforeCPU := int64(-1)
+			if cpuLim.Set {
+				beforeCPU = cpuLim.Mins
 			}
-			if ValidateTRES(k) == nil {
-				prev, err := ParseUint(v, k+" limit")
-				if err != nil {
-					return err
+			targets = append(targets, expireTarget{tres: TRESCPU, beforeMins: beforeCPU})
+
+			// Preserve deterministic order from Slurm's TRES field for audit entries.
+			seen := make(map[string]bool)
+			for _, item := range strings.Split(rec.TRESLimitsField, ",") {
+				item = strings.TrimSpace(item)
+				if item == "" {
+					continue
 				}
-				tresZero = append(tresZero, k+"=0")
-				zeroedTRES = append(zeroedTRES, tresBefore{name: k, mins: prev})
+				k, v, ok := strings.Cut(item, "=")
+				k = strings.TrimSpace(k)
+				v = strings.TrimSpace(v)
+				if !ok || k == "cpu" {
+					continue
+				}
+				if seen[k] {
+					return fmt.Errorf("duplicate %s entries in Slurm TRES data", k)
+				}
+				seen[k] = true
+				lim, err := ParseLimitField(v, k+" limit")
+				if err != nil {
+					if ValidateTRES(k) == nil {
+						return err
+					}
+					continue
+				}
+				if !lim.Set {
+					continue
+				}
+				if t, err := ParseTRES(k); err == nil {
+					targets = append(targets, expireTarget{tres: t, beforeMins: lim.Mins})
+				}
 			}
+		} else {
+			lim, err := accountLimit(rec, targetTRES)
+			if err != nil {
+				return err
+			}
+			before := int64(-1)
+			if lim.Set {
+				before = lim.Mins
+			}
+			targets = append(targets, expireTarget{tres: targetTRES, beforeMins: before})
 		}
-		if len(tresZero) > 0 {
-			setArgs = append(setArgs, "GrpTRESMins="+strings.Join(tresZero, ","))
+
+		updates := make([]slurm.LimitUpdate, len(targets))
+		for i, tgt := range targets {
+			updates[i] = slurm.LimitUpdate{TRES: tgt.tres.String(), Mins: 0}
 		}
-		args := append([]string{"-i", "modify", "account", "account=" + rec.Name, "set"}, setArgs...)
-		args = append(args, "where", "cluster="+cluster)
-		if _, _, err := s.Slurm.RunSacctmgr(ctx, args...); err != nil {
+		if err := s.backend().SetAccountLimits(ctx, cluster, rec.Name, updates); err != nil {
 			return err
 		}
-		if err := s.verifyCPULimitWritten(ctx, cluster, account, 0); err != nil {
-			return err
-		}
-		for _, tb := range zeroedTRES {
-			if err := s.verifyTRESLimitWritten(ctx, cluster, account, tb.name, 0); err != nil {
+		for _, tgt := range targets {
+			if err := s.verifyLimitWritten(ctx, cluster, account, tgt.tres, 0); err != nil {
 				return err
 			}
 		}
-		if err := recordExpireAudit(cluster, rec.Name, "cpu", beforeCPU, reason); err != nil {
-			return err
-		}
-		for _, tb := range zeroedTRES {
-			if err := recordExpireAudit(cluster, rec.Name, tb.name, tb.mins, reason); err != nil {
+		for _, tgt := range targets {
+			if err := recordExpireEntry(record, cluster, rec.Name, tgt.tres, tgt.beforeMins, reason); err != nil {
 				return err
 			}
 		}
 		return nil
-
-	default:
-		beforeMins := int64(-1)
-		if valStr, found, err := ExtractTRES(rec.TRESField, tres); err != nil {
-			return err
-		} else if found && valStr != "" && valStr != "-1" {
-			v, err := ParseUint(valStr, tres+" limit")
-			if err != nil {
-				return err
-			}
-			beforeMins = v
-		}
-		if _, _, err := s.Slurm.RunSacctmgr(ctx,
-			"-i", "modify", "account",
-			"account="+rec.Name,
-			"set", fmt.Sprintf("GrpTRESMins=%s=0", tres),
-			"where", "cluster="+cluster,
-		); err != nil {
-			return err
-		}
-		if err := s.verifyTRESLimitWritten(ctx, cluster, account, tres, 0); err != nil {
-			return err
-		}
-		return recordExpireAudit(cluster, rec.Name, tres, beforeMins, reason)
-	}
+	})
 }
 
 // UserCreateOptions configures sbank user create.
@@ -679,11 +486,7 @@ func (s *Service) UserCreateWithOptions(ctx context.Context, opts UserCreateOpti
 	if err := requireFlag(opts.Username, "user"); err != nil {
 		return err
 	}
-	args := []string{
-		"-i", "add", "user",
-		"cluster=" + opts.Cluster, "name=" + opts.Username, "account=" + opts.Account,
-	}
-	args, err := appendPolicyArgs(args, policyFields{
+	policy, _, err := validateAndBuildPolicy(slurm.PolicyFields{
 		DefaultAccount: opts.DefaultAccount,
 		AdminLevel:     opts.AdminLevel,
 		QOS:            opts.QOS,
@@ -692,8 +495,12 @@ func (s *Service) UserCreateWithOptions(ctx context.Context, opts UserCreateOpti
 	if err != nil {
 		return err
 	}
-	_, _, err = s.Slurm.RunSacctmgr(ctx, args...)
-	return err
+	return s.backend().CreateUser(ctx, slurm.CreateUserOptions{
+		Cluster:  opts.Cluster,
+		Account:  opts.Account,
+		Username: opts.Username,
+		Policy:   policy,
+	})
 }
 
 // UserDelete removes a user (optionally scoped to an account) from a cluster.
@@ -704,15 +511,12 @@ func (s *Service) UserDelete(ctx context.Context, cluster, account, username str
 	if err := requireFlag(username, "user"); err != nil {
 		return err
 	}
-	args := []string{"-i", "delete", "user", "where", "name=" + username, "cluster=" + cluster}
-	if account != "" && account != "null" {
+	if account != "" {
 		if err := ValidateIdentifier(account, "account"); err != nil {
 			return err
 		}
-		args = append(args, "account="+account)
 	}
-	_, _, err := s.Slurm.RunSacctmgr(ctx, args...)
-	return err
+	return s.backend().DeleteUser(ctx, cluster, account, username)
 }
 
 // UserModifyOptions configures sbank user modify.
@@ -738,12 +542,12 @@ func (s *Service) UserModify(ctx context.Context, opts UserModifyOptions) error 
 	if err := requireFlag(opts.Username, "user"); err != nil {
 		return err
 	}
-	if opts.Account != "" && opts.Account != "null" {
+	if opts.Account != "" {
 		if err := ValidateIdentifier(opts.Account, "account"); err != nil {
 			return err
 		}
 	}
-	setArgs, err := appendPolicyArgs(nil, policyFields{
+	policy, hasAny, err := validateAndBuildPolicy(slurm.PolicyFields{
 		DefaultAccount: opts.DefaultAccount,
 		AdminLevel:     opts.AdminLevel,
 		QOS:            opts.QOS,
@@ -756,236 +560,147 @@ func (s *Service) UserModify(ctx context.Context, opts UserModifyOptions) error 
 	if err != nil {
 		return err
 	}
-	if len(setArgs) == 0 {
+	if !hasAny {
 		return fmt.Errorf("no modification fields specified")
 	}
-	args := []string{"-i", "modify", "user", "where", "name=" + opts.Username, "cluster=" + opts.Cluster}
-	if opts.Account != "" && opts.Account != "null" {
-		args = append(args, "account="+opts.Account)
-	}
-	args = append(args, "set")
-	args = append(args, setArgs...)
-	_, _, err = s.Slurm.RunSacctmgr(ctx, args...)
-	return err
+	return s.backend().ModifyUser(ctx, slurm.ModifyUserOptions{
+		Cluster:  opts.Cluster,
+		Account:  opts.Account,
+		Username: opts.Username,
+		Policy:   policy,
+	})
 }
 
-// UserListFormatted lists users in text, json, or csv.
-func (s *Service) UserListFormatted(ctx context.Context, cluster, account, username string, verbose bool, format string, out io.Writer) error {
-	format, err := ValidateOutputFormat(format)
-	if err != nil {
-		return err
-	}
-	var args []string
-	if format == "text" {
-		if !verbose {
-			args = append(args, "-n")
-		}
-	} else {
-		args = append(args, "-nP")
-	}
-	args = append(args, "list", "users")
+// UserList returns matching users (and raw text when pipeFormat is false).
+func (s *Service) UserList(ctx context.Context, cluster, account, username string, verbose, pipeFormat bool) ([]UserRow, string, error) {
 	if cluster != "" {
 		if err := ValidateIdentifier(cluster, "cluster"); err != nil {
-			return err
+			return nil, "", err
 		}
-		args = append(args, "cluster="+cluster)
 	}
 	if account != "" {
 		if err := ValidateIdentifier(account, "account"); err != nil {
-			return err
+			return nil, "", err
 		}
-		args = append(args, "DefaultAccount="+account)
 	}
 	if username != "" {
 		if err := ValidateIdentifier(username, "user"); err != nil {
-			return err
+			return nil, "", err
 		}
-		args = append(args, "names="+username)
 	}
-	if format == "text" {
-		args = append(args, "format=User,DefaultAccount%15,AdminLevel%15")
-	} else {
-		args = append(args, "format=User,DefaultAccount,AdminLevel")
-	}
-	raw, _, err := s.Slurm.RunSacctmgr(ctx, args...)
+	rows, rawText, err := s.backend().ListUsers(ctx, slurm.ListUsersOptions{
+		Cluster:    cluster,
+		Account:    account,
+		Username:   username,
+		Verbose:    verbose,
+		PipeFormat: pipeFormat,
+	})
 	if err != nil {
-		return err
+		return nil, "", err
 	}
-	if format == "text" {
-		_, err = out.Write(raw)
-		return err
+	if rows == nil {
+		rows = []UserRow{}
 	}
-
-	type userRow struct {
-		User           string `json:"user"`
-		DefaultAccount string `json:"default_account"`
-		AdminLevel     string `json:"admin_level"`
-	}
-	rows := []userRow{}
-	for _, line := range strings.Split(string(raw), "\n") {
-		line = strings.TrimRight(line, "\r")
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		parts := strings.Split(line, "|")
-		if len(parts) >= 3 {
-			rows = append(rows, userRow{
-				User:           strings.TrimSpace(parts[0]),
-				DefaultAccount: strings.TrimSpace(parts[1]),
-				AdminLevel:     strings.TrimSpace(parts[2]),
-			})
-		} else if len(parts) == 2 {
-			rows = append(rows, userRow{
-				User:           strings.TrimSpace(parts[0]),
-				DefaultAccount: strings.TrimSpace(parts[1]),
-			})
-		}
-	}
-	if format == "json" {
-		return writeJSON(out, rows)
-	}
-	csvRows := make([][]string, 0, len(rows))
-	for _, r := range rows {
-		csvRows = append(csvRows, []string{r.User, r.DefaultAccount, r.AdminLevel})
-	}
-	return writeCSV(out, []string{"user", "default_account", "admin_level"}, csvRows)
+	return rows, rawText, nil
 }
 
-// UserDefaultAccount returns the trimmed default account for a user (or current user).
+// UserDefaultAccount returns the trimmed default account for a user (or effective CLI user).
 func (s *Service) UserDefaultAccount(ctx context.Context, cluster, username string) (string, error) {
 	if username == "" {
-		username = envUsername()
+		username = s.hostInfo().Username()
 	}
 	if username != "" {
 		if err := ValidateIdentifier(username, "user"); err != nil {
 			return "", err
 		}
 	}
-	args := []string{"-nP", "list", "users"}
 	if cluster != "" {
 		if err := ValidateIdentifier(cluster, "cluster"); err != nil {
 			return "", err
 		}
-		args = append(args, "withassoc", "cluster="+cluster)
 	}
-	args = append(args, "names="+username, "format=DefaultAccount%30")
-	raw, _, err := s.Slurm.RunSacctmgr(ctx, args...)
-	if err != nil {
-		return "", err
-	}
-	firstLine := strings.SplitN(string(raw), "\n", 2)[0]
-	firstField := strings.SplitN(firstLine, "|", 2)[0]
-	return strings.TrimSpace(firstField), nil
+	return s.backend().DefaultAccount(ctx, cluster, username)
 }
 
-// UserAccountFormatted prints user default account info in text, json, or csv.
-func (s *Service) UserAccountFormatted(ctx context.Context, cluster, username string, verbose bool, format string, out io.Writer) error {
-	format, err := ValidateOutputFormat(format)
-	if err != nil {
-		return err
-	}
+// UserAccount queries a user's default account (including verbose Slurm output when requested).
+func (s *Service) UserAccount(ctx context.Context, cluster, username string, verbose bool) (UserAccountResult, error) {
 	if username == "" {
-		username = envUsername()
+		username = s.hostInfo().Username()
 	}
 	if username != "" {
 		if err := ValidateIdentifier(username, "user"); err != nil {
-			return err
+			return UserAccountResult{}, err
 		}
 	}
 	if cluster != "" {
 		if err := ValidateIdentifier(cluster, "cluster"); err != nil {
-			return err
+			return UserAccountResult{}, err
 		}
-	}
-	if format != "text" {
-		acct, err := s.UserDefaultAccount(ctx, cluster, username)
-		if err != nil {
-			return err
-		}
-		if format == "json" {
-			return writeJSON(out, map[string]string{
-				"user":            username,
-				"cluster":         cluster,
-				"default_account": acct,
-			})
-		}
-		return writeCSV(out, []string{"user", "cluster", "default_account"}, [][]string{{username, cluster, acct}})
 	}
 	if verbose {
-		args := []string{"list", "users", "withassoc"}
-		if cluster != "" {
-			args = append(args, "cluster="+cluster)
-		}
-		args = append(args, "names="+username, "format=user%30,cluster%30,DefaultAccount%30")
-		raw, _, err := s.Slurm.RunSacctmgr(ctx, args...)
+		raw, err := s.backend().DefaultAccountVerbose(ctx, cluster, username)
 		if err != nil {
-			return err
+			return UserAccountResult{}, err
 		}
-		_, err = out.Write(raw)
-		return err
+		return UserAccountResult{User: username, Cluster: cluster, RawText: raw}, nil
 	}
-	acct, err := s.UserDefaultAccount(ctx, cluster, username)
+	acct, err := s.backend().DefaultAccount(ctx, cluster, username)
 	if err != nil {
-		return err
+		return UserAccountResult{}, err
 	}
-	if acct != "" {
-		fmt.Fprintln(out, acct)
-	}
-	return nil
+	return UserAccountResult{User: username, Cluster: cluster, DefaultAccount: acct}, nil
 }
 
-// Submit shows the user's balance, validates the job script against balance, and runs sbatch.
+// Submit shows the user's balance, parses and checks the job script once against
+// account balance, and runs sbatch.
 func (s *Service) Submit(ctx context.Context, scriptPath string, out, errOut io.Writer) error {
 	if scriptPath == "" {
 		return fmt.Errorf("must specify job script name")
 	}
-	if _, err := ParseSbatchFile(scriptPath); err != nil {
+	directives, err := ParseSbatchFile(scriptPath)
+	if err != nil {
 		return err
 	}
 
-	username := envUsername()
+	username := s.hostInfo().Username()
 	fmt.Fprintf(errOut, "log: Getting balance for %s\n", username)
-	_ = s.BalanceStatement(ctx, StatementOptions{}, out)
+	rep, err := s.BalanceStatement(ctx, StatementOptions{})
+	if err != nil {
+		fmt.Fprintf(errOut, "warn: unable to retrieve balance: %s\n", err)
+	} else if err := FormatBalanceReport(rep, "text", out); err != nil {
+		fmt.Fprintf(errOut, "warn: unable to format balance: %s\n", err)
+	}
 
 	fmt.Fprintf(errOut, "log: Checking script before submitting\n")
-	ok, err := s.BalanceCheckScript(ctx, scriptPath, "", true, out, errOut)
-	if err != nil || !ok {
+	res, err := s.balanceCheckParsedScript(ctx, directives, "", "cpu")
+	for _, w := range res.Warnings {
+		fmt.Fprintf(errOut, "warn: %s\n", w)
+	}
+	if err != nil {
+		return fmt.Errorf("balance check failed (%w); not submitting %s", err, scriptPath)
+	}
+	if err := FormatBalanceCheck(res, "text", true, out); err != nil {
+		return fmt.Errorf("balance check failed (%w); not submitting %s", err, scriptPath)
+	}
+	if !res.Sufficient {
 		return fmt.Errorf("balance check failed; not submitting %s", scriptPath)
 	}
 
 	fmt.Fprintf(errOut, "log: sbatch'ing the script\n")
-	stdout, stderr, err := s.Slurm.RunSbatch(ctx, scriptPath)
+	stdout, stderr, err := s.backend().SubmitBatch(ctx, scriptPath)
 	_, _ = out.Write(stdout)
 	_, _ = errOut.Write(stderr)
 	return err
 }
 
-// ParseAllocTRESCount extracts an integer resource count for tres from a Slurm
-// AllocTRES string (e.g. "billing=10,cpu=4,gres/gpu=2").
-func ParseAllocTRESCount(allocTRES, tres string) (int64, error) {
-	val, found, err := ExtractTRES(allocTRES, tres)
-	if err != nil {
-		return 0, err
-	}
-	if !found || val == "" {
-		return 0, fmt.Errorf("job has no allocated %s in AllocTRES '%s'", tres, allocTRES)
-	}
-	n, err := ParseUint(val, "allocated "+tres)
-	if err != nil || n <= 0 {
-		return 0, fmt.Errorf("job has non-positive allocated %s (%s)", tres, val)
-	}
-	return n, nil
-}
-
-// RefundJobWithOptions refunds CPU, GPU, billing, or other supported TRES hours for a job with audit dedup.
+// RefundJobWithOptions refunds CPU, GPU, billing, or other supported TRES hours
+// for a job with audit deduplication.
 func (s *Service) RefundJobWithOptions(ctx context.Context, cluster, account string, jobID int64, tres, reason string, forced bool) error {
 	if jobID <= 0 {
 		return fmt.Errorf("jobid must be greater than 0")
 	}
-	if tres == "" {
-		tres = "cpu"
-	}
-	if err := ValidateTRES(tres); err != nil {
+	t, err := ParseTRES(tres)
+	if err != nil {
 		return err
 	}
 	if account != "" {
@@ -994,12 +709,12 @@ func (s *Service) RefundJobWithOptions(ctx context.Context, cluster, account str
 		}
 	}
 
-	var sacctClusterArgs []string
+	sacctCluster := ""
 	if cluster != "" {
 		if err := ValidateIdentifier(cluster, "cluster"); err != nil {
 			return err
 		}
-		sacctClusterArgs = []string{"-M", cluster}
+		sacctCluster = cluster
 	} else {
 		c, err := s.ClusterLocal(ctx)
 		if err != nil || c == "" {
@@ -1008,80 +723,41 @@ func (s *Service) RefundJobWithOptions(ctx context.Context, cluster, account str
 		cluster = c
 	}
 
-	jobStr := strconv.FormatInt(jobID, 10)
 	var hours int64
-
-	if tres == "cpu" {
-		if account == "" {
-			args := append([]string{"-X", "-P", "-n"}, sacctClusterArgs...)
-			args = append(args, "--format", "account", "-j", jobStr)
-			raw, _, err := s.Slurm.RunSacct(ctx, args...)
-			if err != nil {
-				return fmt.Errorf("failed to query sacct for jobid %d", jobID)
-			}
-			firstLine := strings.SplitN(string(raw), "\n", 2)[0]
-			account = strings.TrimSpace(strings.SplitN(firstLine, "|", 2)[0])
-			if account == "" {
-				return fmt.Errorf("unable to determine account for jobid %d", jobID)
-			}
-		}
-
-		args := append([]string{"-X", "-P", "-n"}, sacctClusterArgs...)
-		args = append(args, "--format", "cputime", "-j", jobStr)
-		raw, _, err := s.Slurm.RunSacct(ctx, args...)
+	if t.IsCPU() {
+		resolvedAcct, cpuTimeStr, err := s.backend().JobCPUTime(ctx, sacctCluster, account, jobID)
 		if err != nil {
-			return fmt.Errorf("failed to query sacct for jobid %d", jobID)
+			return err
 		}
-		firstLine := strings.SplitN(string(raw), "\n", 2)[0]
-		cpuTimeStr := strings.TrimSpace(strings.SplitN(firstLine, "|", 2)[0])
-		if cpuTimeStr == "" {
-			return fmt.Errorf("jobid %d not found or has no CPUTime", jobID)
-		}
-
+		account = resolvedAcct
 		hours, err = ParseSlurmTimeToHours(cpuTimeStr)
 		if err != nil {
 			return fmt.Errorf("failed to calculate hours from CPUTime '%s'", cpuTimeStr)
 		}
 	} else {
-		// Single sacct query for non-CPU TRES refunds (gres/gpu, billing)
-		args := append([]string{"-X", "-P", "-n"}, sacctClusterArgs...)
-		args = append(args, "--format", "Account,AllocTRES,Elapsed", "-j", jobStr)
-		raw, _, err := s.Slurm.RunSacct(ctx, args...)
+		resolvedAcct, allocTRES, elapsed, err := s.backend().JobTRESElapsed(ctx, sacctCluster, account, jobID)
 		if err != nil {
-			return fmt.Errorf("failed to query sacct for jobid %d", jobID)
+			return err
 		}
-		firstLine := strings.TrimSpace(strings.SplitN(string(raw), "\n", 2)[0])
-		parts := strings.Split(firstLine, "|")
-		if len(parts) < 3 || firstLine == "" {
-			return fmt.Errorf("jobid %d not found or has no accounting record", jobID)
-		}
-		if account == "" {
-			account = strings.TrimSpace(parts[0])
-			if account == "" {
-				return fmt.Errorf("unable to determine account for jobid %d", jobID)
-			}
-		}
-		tresCount, err := ParseAllocTRESCount(parts[1], tres)
+		account = resolvedAcct
+		tresCount, err := ParseAllocTRES(allocTRES, t)
 		if err != nil {
 			return fmt.Errorf("jobid %d: %w", jobID, err)
 		}
-		elapsedSecs, err := ParseSlurmTimeToSeconds(strings.TrimSpace(parts[2]))
+		elapsedSecs, err := ParseSlurmTimeToSeconds(elapsed)
 		if err != nil {
-			return fmt.Errorf("failed to parse Elapsed '%s' for jobid %d", parts[2], jobID)
+			return fmt.Errorf("failed to parse Elapsed '%s' for jobid %d", elapsed, jobID)
 		}
 		totalTRESSecs, err := safeMul(tresCount, elapsedSecs)
 		if err != nil {
 			return err
 		}
-		if totalTRESSecs > MaxInt-1800 {
-			return fmt.Errorf("refund time overflows safe range for jobid %d", jobID)
-		}
-		hours = (totalTRESSecs + 1800) / 3600
-		if hours == 0 {
-			hours = 1
+		hours, err = roundSecsToHours(totalTRESSecs, fmt.Sprintf("refund time overflows safe range for jobid %d", jobID))
+		if err != nil {
+			return err
 		}
 	}
 
-	_, _, err := s.depositCore(ctx, cluster, account, strconv.FormatInt(hours, 10), tres, "refund", jobID, reason, forced)
+	_, _, err = s.depositCore(ctx, cluster, account, strconv.FormatInt(hours, 10), t.String(), "refund", jobID, reason, forced)
 	return err
 }

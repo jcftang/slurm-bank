@@ -111,8 +111,8 @@ func FuzzParseAllocTRESCount(f *testing.F) {
 	f.Add("billing=100,cpu=4", "billing")
 	f.Add("", "gres/gpu")
 	f.Fuzz(func(t *testing.T, allocTRES, tres string) {
-		if n, err := ParseAllocTRESCount(allocTRES, tres); err == nil && n <= 0 {
-			t.Fatalf("ParseAllocTRESCount(%q, %q) = %d (<= 0)", allocTRES, tres, n)
+		if n, err := ParseAllocTRES(allocTRES, TRES(tres)); err == nil && n <= 0 {
+			t.Fatalf("ParseAllocTRES(%q, %q) = %d (<= 0)", allocTRES, tres, n)
 		}
 	})
 }
@@ -134,7 +134,13 @@ func FuzzAuditLogScan(f *testing.F) {
 	f.Add("{corrupted json\n\n")
 	f.Fuzz(func(t *testing.T, body string) {
 		scanner := bufio.NewScanner(strings.NewReader(body))
-		_, _ = scanAuditReaderForRefund(scanner, "c1", 42, "cpu")
+		ts, err := scanAuditReaderForRefund(scanner, "c1", 42, "cpu")
+		if err != nil && !strings.Contains(err.Error(), "malformed audit log entry at line ") && !strings.Contains(err.Error(), "error scanning audit log") {
+			t.Fatalf("unexpected FindRefund error format: %v", err)
+		}
+		if err == nil && ts != "" {
+			return
+		}
 	})
 }
 

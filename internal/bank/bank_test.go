@@ -12,6 +12,7 @@ import (
 )
 
 func TestPosixCksumMatchesSystemBinary(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("cksum"); err != nil {
 		t.Skip("system cksum not available")
 	}
@@ -39,6 +40,7 @@ func TestPosixCksumMatchesSystemBinary(t *testing.T) {
 }
 
 func TestLockFilenameCaseInsensitive(t *testing.T) {
+	t.Parallel()
 	a := LockFilename("MyCluster", "MyAcct")
 	b := LockFilename("mycluster", "myacct")
 	if a != b {
@@ -47,26 +49,28 @@ func TestLockFilenameCaseInsensitive(t *testing.T) {
 }
 
 func TestAcquireAccountLockContention(t *testing.T) {
-	t.Setenv("SLURMBANK_LOCK_DIR", t.TempDir())
-	l1, err := AcquireAccountLock("MyCluster", "MyAcct")
+	t.Parallel()
+	locker := &FileLocker{Dir: t.TempDir()}
+	r1, err := locker.Lock("MyCluster", "MyAcct")
 	if err != nil {
 		t.Fatalf("first lock failed: %v", err)
 	}
-	defer l1.Release()
+	defer r1()
 
-	if _, err := AcquireAccountLock("mycluster", "myacct"); err == nil {
+	if _, err := locker.Lock("mycluster", "myacct"); err == nil {
 		t.Fatalf("expected contention on second lock")
 	}
-	l1.Release()
+	r1()
 
-	l2, err := AcquireAccountLock("mycluster", "myacct")
+	r2, err := locker.Lock("mycluster", "myacct")
 	if err != nil {
 		t.Fatalf("lock after release failed: %v", err)
 	}
-	l2.Release()
+	r2()
 }
 
 func TestParseSlurmTimeToHours(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		in   string
 		want int64
@@ -96,6 +100,7 @@ func TestParseSlurmTimeToHours(t *testing.T) {
 }
 
 func TestParseHoursAndOverflow(t *testing.T) {
+	t.Parallel()
 	if _, m, err := ParseHours("153722867280912930"); err != nil || m != 9223372036854775800 {
 		t.Fatalf("exact MaxHours failed: m=%d err=%v", m, err)
 	}
@@ -120,6 +125,7 @@ func TestParseHoursAndOverflow(t *testing.T) {
 }
 
 func TestParseSbatch(t *testing.T) {
+	t.Parallel()
 	script := "#!/bin/bash\n" +
 		"#SBATCH --time=02:00:00 # walltime comment\n" +
 		"#SBATCH   --ntasks=4    # tasks comment\n" +
@@ -137,133 +143,106 @@ func TestParseSbatch(t *testing.T) {
 	}
 }
 
-// fakeRunner is an in-memory Slurm command mock for fast hermetic tests.
-type fakeRunner struct {
-	fn func(name string, args []string) (string, error)
-}
-
-func (f *fakeRunner) LookPath(file string) (string, error) { return "/usr/bin/" + file, nil }
-func (f *fakeRunner) Run(_ context.Context, name string, args ...string) ([]byte, []byte, error) {
-	out, err := f.fn(name, args)
-	return []byte(out), nil, err
+func newFakeService() (*Service, *slurm.FakeSlurm, *MemoryAuditLedger) {
+	fake := slurm.NewFakeSlurm()
+	audit := NewMemoryAuditLedger()
+	svc := &Service{
+		Backend: fake,
+		Locker:  NewMemoryLocker(),
+		Audit:   audit,
+	}
+	return svc, fake, audit
 }
 
 func TestDepositAndDeductGPU(t *testing.T) {
-	t.Setenv("SLURMBANK_LOCK_DIR", t.TempDir())
-	gpuLimit := "unset"
-	used := "600"
-	run := "300"
-
-	svc := &Service{
-		Slurm: &slurm.Client{
-			Runner: &fakeRunner{fn: func(name string, args []string) (string, error) {
-				joined := strings.Join(args, " ")
-				switch name {
-				case "sacctmgr":
-					if strings.Contains(joined, "list associations") {
-						gf := ""
-						if gpuLimit != "unset" {
-							gf = "gres/gpu=" + gpuLimit
-						}
-						return fmt.Sprintf("gpuacct|||root|42|6000|%s\n", gf), nil
-					}
-					if strings.Contains(joined, "list cluster") {
-						return "tcluster|billing=1,cpu=64,gres/gpu=4\n", nil
-					}
-					if strings.Contains(joined, "modify account") {
-						for _, a := range args {
-							if strings.HasPrefix(a, "GrpTRESMins=gres/gpu=") {
-								gpuLimit = strings.TrimPrefix(a, "GrpTRESMins=gres/gpu=")
-							}
-						}
-						return "", nil
-					}
-				case "scontrol":
-					return "PriorityType = priority/multifactor\nAccountingStorageTRES = gres/gpu,cpu\nAccountingStorageEnforce = safe\n", nil
-				case "sshare":
-					lf := ""
-					if gpuLimit != "unset" {
-						lf = "gres/gpu=" + gpuLimit
-					}
-					return fmt.Sprintf("CLUSTER: tcluster\n42||%s|gres/gpu=%s|gres/gpu=%s\n", lf, used, run), nil
-				}
-				return "", fmt.Errorf("unexpected command: %s %s", name, joined)
-			}},
-			Sacctmgr: "sacctmgr",
-			Sshare:   "sshare",
-			Scontrol: "scontrol",
-		},
+	t.Parallel()
+	svc, fake, _ := newFakeService()
+	fake.Configs["tcluster"] = slurm.Config{
+		ClusterName:              "tcluster",
+		PriorityType:             "priority/multifactor",
+		AccountingStorageTRES:    []string{"gres/gpu", "cpu"},
+		AccountingStorageEnforce: []string{"safe"},
 	}
+	fake.ClusterTRESMap["tcluster"] = "billing=1,cpu=64,gres/gpu=4"
+	fake.AddAccount("tcluster", &slurm.FakeAccount{
+		Name:        "gpuacct",
+		ParentName:  "root",
+		AssocID:     42,
+		CPULimit:    "6000",
+		TRESRawMins: map[string]int64{"gres/gpu": 600},
+		TRESRunMins: map[string]int64{"gres/gpu": 300},
+	})
 
 	ctx := context.Background()
 	// First deposit initializes: 600 used + 300 run + 2 safety + 600 deposit = 1502
-	if err := svc.Deposit(ctx, "tcluster", "gpuacct", "10", "gres/gpu"); err != nil {
+	if err := svc.Deposit(ctx, "tcluster", "gpuacct", "10", "gres/gpu", ""); err != nil {
 		t.Fatalf("first GPU deposit failed: %v", err)
 	}
-	if gpuLimit != "1502" {
-		t.Fatalf("gpuLimit = %s, want 1502", gpuLimit)
+	acct, _ := fake.GetAccount("tcluster", "gpuacct")
+	if acct.TRESLimits["gres/gpu"] != "1502" {
+		t.Fatalf("gpuLimit = %s, want 1502", acct.TRESLimits["gres/gpu"])
 	}
 
 	// Deduct 5 hours (300 min) -> 1202 (still >= 902 committed)
-	if err := svc.Deduct(ctx, "tcluster", "gpuacct", "5", "gres/gpu"); err != nil {
+	if err := svc.Deduct(ctx, "tcluster", "gpuacct", "5", "gres/gpu", ""); err != nil {
 		t.Fatalf("GPU deduct failed: %v", err)
 	}
-	if gpuLimit != "1202" {
-		t.Fatalf("gpuLimit = %s, want 1202", gpuLimit)
+	acct, _ = fake.GetAccount("tcluster", "gpuacct")
+	if acct.TRESLimits["gres/gpu"] != "1202" {
+		t.Fatalf("gpuLimit = %s, want 1202", acct.TRESLimits["gres/gpu"])
 	}
 
 	// Deduct 6 hours (360 min) -> exceeds 300 withdrawable, must fail
-	if err := svc.Deduct(ctx, "tcluster", "gpuacct", "6", "gres/gpu"); err == nil {
+	if err := svc.Deduct(ctx, "tcluster", "gpuacct", "6", "gres/gpu", ""); err == nil {
 		t.Fatalf("expected GPU over-deduct to fail")
 	}
-	if gpuLimit != "1202" {
-		t.Fatalf("failed deduct mutated gpuLimit to %s", gpuLimit)
+	acct, _ = fake.GetAccount("tcluster", "gpuacct")
+	if acct.TRESLimits["gres/gpu"] != "1202" {
+		t.Fatalf("failed deduct mutated gpuLimit to %s", acct.TRESLimits["gres/gpu"])
 	}
 }
 
 func TestBalanceStatementAndCPUHrs(t *testing.T) {
-	svc := &Service{
-		Slurm: &slurm.Client{
-			Runner: &fakeRunner{fn: func(name string, args []string) (string, error) {
-				joined := strings.Join(args, " ")
-				switch name {
-				case "sacctmgr":
-					if strings.Contains(joined, "list association") {
-						return "project-a||6000|\nproject-a|alice|120|\n", nil
-					}
-					if strings.Contains(joined, "list accounts withassoc") {
-						return "project-a|alice|\nproject-a|bob|\n", nil
-					}
-				case "sshare":
-					return "project-a||x|x|36000|\nproject-a|alice|x|x|7200|\nproject-a|bob|x|x|3600|\n", nil
-				case "sinfo":
-					return "0/0/0/32\n", nil
-				}
-				return "", fmt.Errorf("unexpected: %s %s", name, joined)
-			}},
-			Sacctmgr: "sacctmgr",
-			Sshare:   "sshare",
-			Sinfo:    "sinfo",
+	t.Parallel()
+	svc, fake, _ := newFakeService()
+	fake.AddAccount("localcluster", &slurm.FakeAccount{
+		Name:       "project-a",
+		ParentName: "root",
+		AssocID:    1,
+		CPULimit:   "6000",
+		CPURawMins: 600,
+		Users: map[string]slurm.FakeUserUsage{
+			"alice": {CPURawMins: 120},
+			"bob":   {CPURawMins: 60},
 		},
-	}
+	})
+	fake.Cores["localcluster"] = []slurm.ClusterCores{{Cluster: "localcluster", Cores: 32}}
 
-	var buf bytes.Buffer
-	if err := svc.BalanceStatement(context.Background(), StatementOptions{
+	rep, err := svc.BalanceStatement(context.Background(), StatementOptions{
 		Cluster:    "localcluster",
 		RawAccount: "project-a",
-	}, &buf); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("BalanceStatement -b failed: %v", err)
+	}
+	var buf bytes.Buffer
+	if err := FormatBalanceReport(rep, "text", &buf); err != nil {
+		t.Fatalf("FormatBalanceReport: %v", err)
 	}
 	if strings.TrimSpace(buf.String()) != "90" {
 		t.Fatalf("raw balance = %q, want 90", buf.String())
 	}
 
+	rows, err := svc.ClusterCapacity(context.Background(), "localcluster", "", "day")
+	if err != nil {
+		t.Fatalf("ClusterCapacity failed: %v", err)
+	}
 	buf.Reset()
-	if err := svc.ClusterCPUHrs(context.Background(), "localcluster", "", "day", "hours", &buf); err != nil {
-		t.Fatalf("ClusterCPUHrs failed: %v", err)
+	if err := FormatClusterCapacity(rows, "hours", "text", &buf); err != nil {
+		t.Fatalf("FormatClusterCapacity failed: %v", err)
 	}
 	if !strings.Contains(buf.String(), "768 hrs") {
-		t.Fatalf("unexpected ClusterCPUHrs output: %q", buf.String())
+		t.Fatalf("unexpected ClusterCapacity output: %q", buf.String())
 	}
 }
 

@@ -4,11 +4,10 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -31,14 +30,56 @@ type AuditEntry struct {
 	Forced     bool   `json:"forced,omitempty"`
 }
 
-func auditLogPath() string {
-	return strings.TrimSpace(os.Getenv("SLURMBANK_AUDIT_LOG"))
+// AuditFilter controls filtering for AuditLedger.Query.
+type AuditFilter struct {
+	Cluster   string
+	Account   string
+	TRES      string
+	Op        string
+	StartDate string // YYYY-MM-DD or RFC3339
+	EndDate   string // YYYY-MM-DD or RFC3339
+	Limit     int    // 0 = unlimited; returns the most recent N matching entries
 }
 
-// verifyAuditWritable fails closed if SLURMBANK_AUDIT_LOG is explicitly configured
-// but cannot be opened for append. When unset, auditing is disabled (no-op).
-func verifyAuditWritable() error {
-	path := auditLogPath()
+func enrichAuditEntry(entry AuditEntry, clock Clock, host HostInfo) AuditEntry {
+	if entry.Timestamp == "" {
+		entry.Timestamp = defaultClock(clock).Now().UTC().Format(time.RFC3339)
+	}
+	if entry.Actor == "" {
+		entry.Actor = defaultHostInfo(host).Actor()
+	}
+	if entry.Host == "" {
+		entry.Host = defaultHostInfo(host).Hostname()
+	}
+	return entry
+}
+
+// FileAuditLedger implements AuditLedger backed by an append-only JSONL file
+// guarded by an exclusive flock. When Path is empty, writes and refund checks
+// are no-ops and Query returns an error.
+type FileAuditLedger struct {
+	Path  string
+	Clock Clock
+	Host  HostInfo
+}
+
+// NewFileAuditLedgerFromEnv constructs a FileAuditLedger configured from
+// SLURMBANK_AUDIT_LOG.
+func NewFileAuditLedgerFromEnv() *FileAuditLedger {
+	return &FileAuditLedger{Path: strings.TrimSpace(os.Getenv("SLURMBANK_AUDIT_LOG"))}
+}
+
+func (l *FileAuditLedger) path() string {
+	if l == nil {
+		return ""
+	}
+	return strings.TrimSpace(l.Path)
+}
+
+// VerifyWritable fails closed if Path is explicitly configured but cannot be
+// opened for append. When Path is empty, auditing is disabled (no-op).
+func (l *FileAuditLedger) VerifyWritable() error {
+	path := l.path()
 	if path == "" {
 		return nil
 	}
@@ -53,23 +94,14 @@ func verifyAuditWritable() error {
 	return f.Close()
 }
 
-// recordAudit appends an AuditEntry as a single JSONL line under an exclusive flock.
-func recordAudit(entry AuditEntry) error {
-	path := auditLogPath()
+// Record appends an AuditEntry as a single compact JSONL line under an
+// exclusive flock.
+func (l *FileAuditLedger) Record(entry AuditEntry) error {
+	path := l.path()
 	if path == "" {
 		return nil
 	}
-	if entry.Timestamp == "" {
-		entry.Timestamp = time.Now().UTC().Format(time.RFC3339)
-	}
-	if entry.Actor == "" {
-		entry.Actor = currentUsername()
-	}
-	if entry.Host == "" {
-		if h, err := os.Hostname(); err == nil {
-			entry.Host = h
-		}
-	}
+	entry = enrichAuditEntry(entry, l.Clock, l.Host)
 	data, err := json.Marshal(entry)
 	if err != nil {
 		return fmt.Errorf("failed to marshal audit entry: %w", err)
@@ -97,10 +129,11 @@ func recordAudit(entry AuditEntry) error {
 	return nil
 }
 
-// findExistingRefund scans the configured audit log for an earlier refund matching
-// (cluster, jobID, tres). Returns the timestamp of the prior refund if found.
-func findExistingRefund(cluster string, jobID int64, tres string) (string, error) {
-	path := auditLogPath()
+// FindRefund scans the configured audit log for an earlier refund matching
+// (cluster, jobID, tres). It fails closed on malformed JSONL lines so log
+// corruption cannot mask a prior refund.
+func (l *FileAuditLedger) FindRefund(cluster string, jobID int64, tres string) (string, error) {
+	path := l.path()
 	if path == "" {
 		return "", nil
 	}
@@ -113,28 +146,23 @@ func findExistingRefund(cluster string, jobID int64, tres string) (string, error
 	}
 	defer f.Close()
 
-	return scanAuditForRefund(f, cluster, jobID, tres)
-}
-
-func scanAuditForRefund(r *os.File, cluster string, jobID int64, tres string) (string, error) {
-	return scanAuditReaderForRefund(bufio.NewScanner(r), cluster, jobID, tres)
+	return scanAuditReaderForRefund(bufio.NewScanner(f), cluster, jobID, tres)
 }
 
 func scanAuditReaderForRefund(scanner *bufio.Scanner, cluster string, jobID int64, tres string) (string, error) {
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	lineNum := 0
 	for scanner.Scan() {
+		lineNum++
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
 			continue
 		}
 		var e AuditEntry
 		if err := json.Unmarshal([]byte(line), &e); err != nil {
-			continue
+			return "", fmt.Errorf("malformed audit log entry at line %d: %w", lineNum, err)
 		}
-		if e.Op == "refund" &&
-			e.JobID == jobID &&
-			strings.EqualFold(e.Cluster, cluster) &&
-			e.TRES == tres {
+		if matchesRefund(e, cluster, jobID, tres) {
 			if e.Timestamp != "" {
 				return e.Timestamp, nil
 			}
@@ -147,15 +175,11 @@ func scanAuditReaderForRefund(scanner *bufio.Scanner, cluster string, jobID int6
 	return "", nil
 }
 
-// AuditFilter controls filtering for QueryAudit.
-type AuditFilter struct {
-	Cluster   string
-	Account   string
-	TRES      string
-	Op        string
-	StartDate string // YYYY-MM-DD or RFC3339
-	EndDate   string // YYYY-MM-DD or RFC3339
-	Limit     int    // 0 = unlimited; returns the most recent N matching entries
+func matchesRefund(e AuditEntry, cluster string, jobID int64, tres string) bool {
+	return e.Op == "refund" &&
+		e.JobID == jobID &&
+		strings.EqualFold(e.Cluster, cluster) &&
+		e.TRES == tres
 }
 
 func parseAuditBound(s string, endOfDay bool) (time.Time, error) {
@@ -178,34 +202,82 @@ func parseAuditBound(s string, endOfDay bool) (time.Time, error) {
 	return time.Time{}, fmt.Errorf("invalid date '%s': expected yyyy-mm-dd or RFC3339", s)
 }
 
-// QueryAudit reads and filters entries from SLURMBANK_AUDIT_LOG.
-func QueryAudit(filter AuditFilter) ([]AuditEntry, error) {
-	path := auditLogPath()
-	if path == "" {
-		return nil, fmt.Errorf("SLURMBANK_AUDIT_LOG is not set")
-	}
-	startTime, err := parseAuditBound(filter.StartDate, false)
+func parseAuditFilter(filter AuditFilter) (startTime, endTime time.Time, err error) {
+	startTime, err = parseAuditBound(filter.StartDate, false)
 	if err != nil {
-		return nil, err
+		return time.Time{}, time.Time{}, err
 	}
-	endTime, err := parseAuditBound(filter.EndDate, true)
+	endTime, err = parseAuditBound(filter.EndDate, true)
 	if err != nil {
-		return nil, err
+		return time.Time{}, time.Time{}, err
 	}
 	if filter.Limit < 0 {
-		return nil, fmt.Errorf("limit must be non-negative")
+		return time.Time{}, time.Time{}, fmt.Errorf("limit must be non-negative")
+	}
+	return startTime, endTime, nil
+}
+
+func matchesAuditFilter(e AuditEntry, filter AuditFilter, startTime, endTime time.Time) (matched, badTimestamp bool) {
+	if filter.Cluster != "" && !strings.EqualFold(e.Cluster, filter.Cluster) {
+		return false, false
+	}
+	if filter.Account != "" && !strings.EqualFold(e.Account, filter.Account) {
+		return false, false
+	}
+	if filter.TRES != "" && !strings.EqualFold(e.TRES, filter.TRES) {
+		return false, false
+	}
+	if filter.Op != "" && !strings.EqualFold(e.Op, filter.Op) {
+		return false, false
+	}
+	if !startTime.IsZero() || !endTime.IsZero() {
+		ts, err := time.Parse(time.RFC3339, e.Timestamp)
+		if err != nil {
+			return false, true
+		}
+		if !startTime.IsZero() && ts.Before(startTime) {
+			return false, false
+		}
+		if !endTime.IsZero() && ts.After(endTime) {
+			return false, false
+		}
+	}
+	return true, false
+}
+
+func finalizeAuditEntries(entries []AuditEntry, limit int) []AuditEntry {
+	if limit > 0 && len(entries) > limit {
+		entries = entries[len(entries)-limit:]
+	}
+	if entries == nil {
+		entries = []AuditEntry{}
+	}
+	return entries
+}
+
+// Query reads and filters entries from Path, skipping malformed JSONL lines and
+// unparseable timestamps under date filters while reporting the skipped count.
+func (l *FileAuditLedger) Query(filter AuditFilter) (AuditQueryResult, error) {
+	path := l.path()
+	if path == "" {
+		return AuditQueryResult{}, fmt.Errorf("SLURMBANK_AUDIT_LOG is not set")
+	}
+	startTime, endTime, err := parseAuditFilter(filter)
+	if err != nil {
+		return AuditQueryResult{}, err
 	}
 
 	f, err := os.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return []AuditEntry{}, nil
+			return AuditQueryResult{Entries: []AuditEntry{}}, nil
 		}
-		return nil, fmt.Errorf("unable to read audit log %s: %w", path, err)
+		return AuditQueryResult{}, fmt.Errorf("unable to read audit log %s: %w", path, err)
 	}
 	defer f.Close()
 
 	var entries []AuditEntry
+	skipped := 0
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for scanner.Scan() {
@@ -215,91 +287,125 @@ func QueryAudit(filter AuditFilter) ([]AuditEntry, error) {
 		}
 		var e AuditEntry
 		if err := json.Unmarshal([]byte(line), &e); err != nil {
+			skipped++
 			continue
 		}
-		if filter.Cluster != "" && !strings.EqualFold(e.Cluster, filter.Cluster) {
+		ok, badTS := matchesAuditFilter(e, filter, startTime, endTime)
+		if badTS {
+			skipped++
 			continue
 		}
-		if filter.Account != "" && !strings.EqualFold(e.Account, filter.Account) {
-			continue
+		if ok {
+			entries = append(entries, e)
 		}
-		if filter.TRES != "" && !strings.EqualFold(e.TRES, filter.TRES) {
-			continue
-		}
-		if filter.Op != "" && !strings.EqualFold(e.Op, filter.Op) {
-			continue
-		}
-		if !startTime.IsZero() || !endTime.IsZero() {
-			ts, err := time.Parse(time.RFC3339, e.Timestamp)
-			if err != nil {
-				continue
-			}
-			if !startTime.IsZero() && ts.Before(startTime) {
-				continue
-			}
-			if !endTime.IsZero() && ts.After(endTime) {
-				continue
-			}
-		}
-		entries = append(entries, e)
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("error reading audit log %s: %w", path, err)
+		return AuditQueryResult{}, fmt.Errorf("error reading audit log %s: %w", path, err)
 	}
-	if filter.Limit > 0 && len(entries) > filter.Limit {
-		entries = entries[len(entries)-filter.Limit:]
-	}
-	if entries == nil {
-		entries = []AuditEntry{}
-	}
-	return entries, nil
+	return AuditQueryResult{
+		Entries:      finalizeAuditEntries(entries, filter.Limit),
+		SkippedLines: skipped,
+	}, nil
 }
 
-// FormatAudit writes audit entries in text, json, or csv format.
-func FormatAudit(entries []AuditEntry, format string, out io.Writer) error {
-	format, err := ValidateOutputFormat(format)
-	if err != nil {
-		return err
-	}
-	switch format {
-	case "json":
-		return writeJSON(out, entries)
-	case "csv":
-		rows := make([][]string, 0, len(entries))
-		for _, e := range entries {
-			jobStr := ""
-			if e.JobID > 0 {
-				jobStr = strconv.FormatInt(e.JobID, 10)
-			}
-			rows = append(rows, []string{
-				e.Timestamp, e.Op, e.Actor, e.Host, e.Cluster, e.Account, e.TRES,
-				strconv.FormatInt(e.DeltaHours, 10),
-				strconv.FormatInt(e.BeforeMins, 10),
-				strconv.FormatInt(e.AfterMins, 10),
-				jobStr, e.Reason, strconv.FormatBool(e.Forced),
-			})
-		}
-		return writeCSV(out, []string{
-			"ts", "op", "actor", "host", "cluster", "account", "tres",
-			"delta_hours", "before_mins", "after_mins", "job_id", "reason", "forced",
-		}, rows)
-	default:
-		fmt.Fprintf(out, "%-20s %-12s %-10s %-12s %-14s %-12s %8s %10s %10s  %s\n",
-			"Timestamp", "Op", "Actor", "Cluster", "Account", "TRES", "DeltaHr", "BeforeMin", "AfterMin", "Reason")
-		fmt.Fprintf(out, "%s\n", strings.Repeat("-", 120))
-		for _, e := range entries {
-			reason := e.Reason
-			if e.JobID > 0 {
-				if reason != "" {
-					reason = fmt.Sprintf("job=%d %s", e.JobID, reason)
-				} else {
-					reason = fmt.Sprintf("job=%d", e.JobID)
-				}
-			}
-			fmt.Fprintf(out, "%-20s %-12s %-10s %-12s %-14s %-12s %8d %10d %10d  %s\n",
-				e.Timestamp, e.Op, e.Actor, e.Cluster, e.Account, e.TRES,
-				e.DeltaHours, e.BeforeMins, e.AfterMins, reason)
-		}
+// MemoryAuditLedger implements AuditLedger in memory for parallel,
+// filesystem-free tests.
+type MemoryAuditLedger struct {
+	mu        sync.RWMutex
+	entries   []AuditEntry
+	Clock     Clock
+	Host      HostInfo
+	Disabled  bool
+	VerifyErr error
+	RecordErr error
+}
+
+// NewMemoryAuditLedger returns an initialized MemoryAuditLedger.
+func NewMemoryAuditLedger() *MemoryAuditLedger {
+	return &MemoryAuditLedger{}
+}
+
+// VerifyWritable returns VerifyErr when set, or nil otherwise.
+func (m *MemoryAuditLedger) VerifyWritable() error {
+	if m.Disabled {
 		return nil
 	}
+	return m.VerifyErr
+}
+
+// Record enriches and appends an AuditEntry in memory unless Disabled or
+// RecordErr is set.
+func (m *MemoryAuditLedger) Record(entry AuditEntry) error {
+	if m.Disabled {
+		return nil
+	}
+	if m.RecordErr != nil {
+		return m.RecordErr
+	}
+	entry = enrichAuditEntry(entry, m.Clock, m.Host)
+	m.mu.Lock()
+	m.entries = append(m.entries, entry)
+	m.mu.Unlock()
+	return nil
+}
+
+// FindRefund returns the timestamp of the first matching refund entry.
+func (m *MemoryAuditLedger) FindRefund(cluster string, jobID int64, tres string) (string, error) {
+	if m.Disabled {
+		return "", nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, e := range m.entries {
+		if matchesRefund(e, cluster, jobID, tres) {
+			if e.Timestamp != "" {
+				return e.Timestamp, nil
+			}
+			return "earlier", nil
+		}
+	}
+	return "", nil
+}
+
+// Query filters in-memory audit entries using the same rules as FileAuditLedger.
+func (m *MemoryAuditLedger) Query(filter AuditFilter) (AuditQueryResult, error) {
+	if m.Disabled {
+		return AuditQueryResult{}, fmt.Errorf("SLURMBANK_AUDIT_LOG is not set")
+	}
+	startTime, endTime, err := parseAuditFilter(filter)
+	if err != nil {
+		return AuditQueryResult{}, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var entries []AuditEntry
+	skipped := 0
+	for _, e := range m.entries {
+		ok, badTS := matchesAuditFilter(e, filter, startTime, endTime)
+		if badTS {
+			skipped++
+			continue
+		}
+		if ok {
+			entries = append(entries, e)
+		}
+	}
+	return AuditQueryResult{
+		Entries:      finalizeAuditEntries(entries, filter.Limit),
+		SkippedLines: skipped,
+	}, nil
+}
+
+// Entries returns a snapshot copy of recorded entries for test assertions.
+func (m *MemoryAuditLedger) Entries() []AuditEntry {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]AuditEntry, len(m.entries))
+	copy(out, m.entries)
+	return out
+}
+
+// QueryAudit reads and filters entries via the Service's configured AuditLedger.
+func (s *Service) QueryAudit(filter AuditFilter) (AuditQueryResult, error) {
+	return s.audit().Query(filter)
 }
