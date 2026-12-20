@@ -4,8 +4,11 @@ HTMLDIR?=$(PREFIX)/share/doc/slurm-bank/html
 MANS=sbank sbank-deposit sbank-deduct sbank-balance sbank-project sbank-user	\
 	sbank-time sbank-cluster sbank-submit sbank-version	\
 	sbank-refund
-BINS=${MANS} sbank-bank-common _sbank-balance.pl _sbank-common-cpu_hrs.pl
 VERSION=$(shell cat VERSION)
+SBANK_VERSION=$(patsubst slurm-bank-%,%,$(VERSION))
+GO?=go
+CGO_ENABLED?=0
+BIN=bin/sbank
 
 # If ikiwiki is available, build static html docs suitable for being
 # shipped in the software package.
@@ -18,10 +21,16 @@ endif
 
 all: build
 
-build:
+build: $(BIN)
 	set -e; for man in $(MANS); do \
 		./mdwn2man $$man 1 doc/$$man.mdwn > $$man.1; \
 	done
+
+$(BIN): go.mod $(shell find cmd internal -name '*.go')
+	mkdir -p bin
+	CGO_ENABLED=$(CGO_ENABLED) $(GO) build -trimpath \
+		-ldflags "-s -w -X github.com/jcftang/slurm-bank/internal/cli.Version=$(SBANK_VERSION)" \
+		-o $(BIN) ./cmd/sbank
 
 html: docs
 
@@ -38,14 +47,7 @@ endif
 
 install: build
 	install -d $(DESTDIR)$(PREFIX)/bin
-	install -m644 src/shflags $(DESTDIR)$(PREFIX)/bin
-	set -e; for bin in $(BINS); do \
-		install -m 644 src/$$bin $(DESTDIR)$(PREFIX)/bin; \
-	done
-	install -m 644 src/sbank-common $(DESTDIR)$(PREFIX)/bin;
-	chmod +x $(DESTDIR)$(PREFIX)/bin/sbank
-	chmod +x $(DESTDIR)$(PREFIX)/bin/_sbank-balance.pl
-	chmod +x $(DESTDIR)$(PREFIX)/bin/_sbank-common-cpu_hrs.pl
+	install -m 0755 $(BIN) $(DESTDIR)$(PREFIX)/bin/sbank
 
 	install -d $(DESTDIR)$(PREFIX)/share/man/man1
 	set -e; for man in $(MANS); do \
@@ -59,6 +61,7 @@ install-docs: docs
         fi
 
 runtests:
+	$(GO) test -race ./...
 	$(MAKE) -C t runtests
 
 test: build
@@ -70,7 +73,22 @@ clean:
 	for man in $(MANS); do \
                 rm -f $$man.1; \
         done
-	rm -rf html doc/.ikiwiki
+	rm -rf bin dist html doc/.ikiwiki
+
+rpm-cross:
+	set -e; for man in $(MANS); do \
+		./mdwn2man $$man 1 doc/$$man.mdwn > $$man.1; \
+	done
+	mkdir -p dist
+	set -e; for arch in amd64 arm64; do \
+		GOOS=linux GOARCH=$$arch CGO_ENABLED=0 $(GO) build -trimpath \
+			-ldflags "-s -w -X github.com/jcftang/slurm-bank/internal/cli.Version=$(SBANK_VERSION)" \
+			-o dist/sbank-linux-$$arch ./cmd/sbank; \
+		cp dist/sbank-linux-$$arch dist/sbank; \
+		VERSION=$(SBANK_VERSION) ARCH=$$arch \
+			nfpm package -f nfpm.yaml -p rpm -t dist/; \
+	done
+	rm -f dist/sbank
 
 dist:
 	git archive --format tar --prefix=$$(cat VERSION)/ HEAD | \

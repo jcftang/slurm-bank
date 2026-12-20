@@ -1,5 +1,8 @@
 # Pass --with docs to rpmbuild if you want the HTML documentation (requires ikiwiki)
 
+%global debug_package %{nil}
+%global __strip /bin/true
+
 Name:           slurm-bank
 Version:        1.5.0
 Release:        1%{?dist}
@@ -11,9 +14,8 @@ URL:            http://www.tchpc.tcd.ie/
 Source0:        slurm-bank-%{version}.tar.gz
 BuildRoot:      %{_tmppath}/%{name}-%{version}-%{release}-root-%(%{__id_u} -n)
 
-BuildArch:      noarch
-BuildRequires:  perl, bash, rsync, make, which
-Requires:       slurm >= 2.2.0, perl, bash, util-linux, coreutils, gawk, grep, sed, which, bc
+BuildRequires:  golang >= 1.22, perl, make, which
+Requires:       slurm >= 2.2.0
 
 %define path_settings HTMLDIR=%{_docdir}/%{name}-%{version}/html
 

@@ -1,0 +1,81 @@
+name: "slurm-bank"
+arch: "${ARCH}"
+platform: "linux"
+version: "${VERSION}"
+release: "1"
+section: "default"
+priority: "extra"
+maintainer: "Jimmy Tang <jcftang@gmail.com>"
+description: |
+  SLURM Bank, resource allocation banking for Slurm.
+  Deposit and deduct CPU and GPU hours on Slurm accounts and enforce
+  account balances via slurmdbd and slurmctld.
+homepage: "http://www.tchpc.tcd.ie/"
+license: "GPLv2"
+depends:
+  - "slurm >= 2.2.0"
+contents:
+  - src: "dist/sbank"
+    dst: "/usr/bin/sbank"
+    file_info:
+      mode: 0755
+  - src: "src/sbank.bash_completion"
+    dst: "/etc/bash_completion.d/sbank"
+    file_info:
+      mode: 0644
+  - src: "sbank.1"
+    dst: "/usr/share/man/man1/sbank.1"
+    file_info:
+      mode: 0644
+  - src: "sbank-balance.1"
+    dst: "/usr/share/man/man1/sbank-balance.1"
+    file_info:
+      mode: 0644
+  - src: "sbank-cluster.1"
+    dst: "/usr/share/man/man1/sbank-cluster.1"
+    file_info:
+      mode: 0644
+  - src: "sbank-deduct.1"
+    dst: "/usr/share/man/man1/sbank-deduct.1"
+    file_info:
+      mode: 0644
+  - src: "sbank-deposit.1"
+    dst: "/usr/share/man/man1/sbank-deposit.1"
+    file_info:
+      mode: 0644
+  - src: "sbank-project.1"
+    dst: "/usr/share/man/man1/sbank-project.1"
+    file_info:
+      mode: 0644
+  - src: "sbank-refund.1"
+    dst: "/usr/share/man/man1/sbank-refund.1"
+    file_info:
+      mode: 0644
+  - src: "sbank-submit.1"
+    dst: "/usr/share/man/man1/sbank-submit.1"
+    file_info:
+      mode: 0644
+  - src: "sbank-time.1"
+    dst: "/usr/share/man/man1/sbank-time.1"
+    file_info:
+      mode: 0644
+  - src: "sbank-user.1"
+    dst: "/usr/share/man/man1/sbank-user.1"
+    file_info:
+      mode: 0644
+  - src: "sbank-version.1"
+    dst: "/usr/share/man/man1/sbank-version.1"
+    file_info:
+      mode: 0644
+  - src: "AUTHORS"
+    dst: "/usr/share/doc/slurm-bank/AUTHORS"
+    type: "doc"
+    file_info:
+      mode: 0644
+  - src: "README"
+    dst: "/usr/share/doc/slurm-bank/README"
+    type: "doc"
+    file_info:
+      mode: 0644
+rpm:
+  group: "System"

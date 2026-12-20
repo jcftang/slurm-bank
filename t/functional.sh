@@ -3,53 +3,32 @@ set -u
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
-SOURCE_DIR=${SBANK_TEST_SOURCE:-$REPO_ROOT/src}
+SBANK_BIN=${SBANK_BIN:-$REPO_ROOT/bin/sbank}
 TMP_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/slurm-bank-test.XXXXXX")
 trap 'rm -rf "$TMP_ROOT"' EXIT
 
+if [ ! -x "$SBANK_BIN" ]; then
+    echo "ERROR: sbank binary not found or not executable at $SBANK_BIN (run 'make build' first)" >&2
+    exit 1
+fi
+
 FAKE_BIN="$TMP_ROOT/bin"
-STAGED_SRC="$TMP_ROOT/src"
 LOG="$TMP_ROOT/commands.log"
 ERR="$TMP_ROOT/stderr"
 ASSOC_LIMIT_STATE="$TMP_ROOT/assoc-limit"
-mkdir -p "$FAKE_BIN" "$STAGED_SRC"
+mkdir -p "$FAKE_BIN"
 : > "$LOG"
 printf '%s\n' 120 > "$ASSOC_LIMIT_STATE"
 
 export SBANK_TEST_LOG="$LOG"
 export ASSOC_LIMIT_STATE
-export FAKE_BALANCE=1000
+export FAKE_BALANCE_MINS=60000
 export FAKE_DEFAULT_ACCOUNT=defaultacct
 export FAKE_LOCAL_CLUSTER=localcluster
 export FAKE_SACCT_ACCOUNT=refundacct
 export FAKE_SACCT_CPUTIME=01:00:00
 export FAKE_SINFO_OUTPUT=$'16 debug\n32 batch'
 export SLURMBANK_LOCK_DIR="$TMP_ROOT/locks"
-
-# Stage the production shell code so helper programs can be replaced without
-# modifying the checkout. The real shFlags implementation is still used.
-cp "$SOURCE_DIR/sbank" "$STAGED_SRC/"
-cp "$SOURCE_DIR/sbank-common" "$STAGED_SRC/"
-cp "$SOURCE_DIR/sbank-bank-common" "$STAGED_SRC/"
-for command in balance cluster deduct deposit project refund submit time user version; do
-    cp "$SOURCE_DIR/sbank-$command" "$STAGED_SRC/"
-done
-cp -L "$SOURCE_DIR/shflags" "$STAGED_SRC/shflags"
-chmod +x "$STAGED_SRC/sbank"
-
-cat > "$STAGED_SRC/_sbank-balance.pl" <<'EOF_HELPER'
-#!/usr/bin/env bash
-printf '_sbank-balance.pl %s\n' "$*" >> "$SBANK_TEST_LOG"
-printf '%s\n' "${FAKE_BALANCE:-1000}"
-EOF_HELPER
-chmod +x "$STAGED_SRC/_sbank-balance.pl"
-
-cat > "$STAGED_SRC/_sbank-common-cpu_hrs.pl" <<'EOF_HELPER'
-#!/usr/bin/env bash
-printf '_sbank-common-cpu_hrs.pl %s\n' "$*" >> "$SBANK_TEST_LOG"
-printf '100\n'
-EOF_HELPER
-chmod +x "$STAGED_SRC/_sbank-common-cpu_hrs.pl"
 
 cat > "$FAKE_BIN/sacctmgr" <<'EOF_FAKE'
 #!/usr/bin/env bash
@@ -77,6 +56,7 @@ case "$args" in
             printf 'ROOT||0|\n'
         fi
         printf 'project-a||6000|\nproject-a|alice|120|\nproject-b||12000|\n'
+        printf 'testacct||%s|\ndefaultacct||%s|\n' "${FAKE_BALANCE_MINS:-60000}" "${FAKE_BALANCE_MINS:-60000}"
         if [ "${FAKE_INCLUDE_UNLIMITED:-0}" = "1" ]; then
             printf 'unlimited|||\n'
         fi
@@ -230,6 +210,8 @@ rows+=(
     'project-b||x|x|72000|'
     'project-b|alice|x|x|14400|'
     'project-b|charlie|x|x|18000|'
+    'testacct||x|x|0|'
+    'defaultacct||x|x|0|'
 )
 if [ "${FAKE_INCLUDE_UNLIMITED:-0}" = "1" ]; then
     rows+=('unlimited||x|x|3600|' 'unlimited|alice|x|x|1800|')
@@ -292,8 +274,8 @@ awk "BEGIN { print $expr }"
 EOF_FAKE
 chmod +x "$FAKE_BIN/bc"
 
-export PATH="$STAGED_SRC:$FAKE_BIN:/usr/bin:/bin"
-SBANK="$STAGED_SRC/sbank"
+export PATH="$FAKE_BIN:/usr/bin:/bin"
+SBANK="$SBANK_BIN"
 
 TESTS=0
 FAILURES=0
@@ -540,10 +522,14 @@ assert_log_contains 'sacctmgr -i delete cluster newcluster' 'cluster delete emit
 
 reset_log
 run "$SBANK" cluster cpuhrs -c remote
-assert_log_contains '_sbank-common-cpu_hrs.pl -t hours -i year -M remote' 'cluster cpuhrs reports yearly usage'
-assert_log_contains '_sbank-common-cpu_hrs.pl -t hours -i month -M remote' 'cluster cpuhrs reports monthly usage'
-assert_log_contains '_sbank-common-cpu_hrs.pl -t hours -i week -M remote' 'cluster cpuhrs reports weekly usage'
-assert_log_contains '_sbank-common-cpu_hrs.pl -t hours -i day -M remote' 'cluster cpuhrs reports daily usage'
+assert_rc 0 'cluster cpuhrs succeeds'
+assert_contains "$OUT" 'Period = year' 'cluster cpuhrs reports yearly capacity'
+assert_contains "$OUT" 'Period = month' 'cluster cpuhrs reports monthly capacity'
+assert_contains "$OUT" 'Period = week' 'cluster cpuhrs reports weekly capacity'
+assert_contains "$OUT" 'Period = day' 'cluster cpuhrs reports daily capacity'
+assert_contains "$OUT" '280,320 hrs' 'cluster cpuhrs calculates yearly hours'
+assert_contains "$OUT" '768 hrs' 'cluster cpuhrs calculates daily hours'
+assert_log_contains 'sinfo -o %C -h -M remote' 'cluster cpuhrs queries sinfo for target cluster'
 
 reset_log
 run "$SBANK" project create -c cluster-a -a project-a
@@ -661,29 +647,24 @@ assert_rc 1 'deduct rejects leading-dash cluster through real shflags'
 assert_contains "$STDERR" "must not start with '-'" 'deduct explains leading-dash cluster error'
 assert_log_not_contains 'modify account' 'deduct with leading-dash cluster does not mutate accounting limit'
 
-export FAKE_BALANCE=1000
+export FAKE_BALANCE_MINS=60000
 reset_log
-run "$SBANK" balance statement -c cluster-a -a project-a -u alice -s 2026-01-01 -A -U
-assert_eq '1000' "$OUT" 'balance statement returns helper result'
-assert_log_contains '_sbank-balance.pl -c cluster-a -a project-a -u alice -s 2026-01-01 -A -U' 'balance statement forwards all filters'
-
-reset_log
-run "$SBANK" balance request -c cluster-a -a project-a -t 250
+run "$SBANK" balance request -c cluster-a -a testacct -t 250
 assert_rc 0 'balance request succeeds when balance is sufficient'
 assert_eq '750' "$OUT" 'balance request returns post-request balance'
-assert_log_contains '_sbank-balance.pl -c cluster-a -b project-a' 'balance request forwards cluster to balance helper'
+assert_log_contains 'cluster=cluster-a' 'balance request forwards cluster to sacctmgr'
 
-run "$SBANK" balance request -c cluster-a -a project-a -t 1000
+run "$SBANK" balance request -c cluster-a -a testacct -t 1000
 assert_rc 0 'balance request succeeds when post-request balance is exactly zero'
 assert_eq '0' "$OUT" 'balance request returns zero on exact balance match'
 assert_not_contains "$STDERR" 'does not have enough time' 'balance request emits no warning when balance_post == 0'
 
-run "$SBANK" balance request -c cluster-a -a project-a -t 1200
+run "$SBANK" balance request -c cluster-a -a testacct -t 1200
 assert_rc 1 'balance request returns non-zero when insufficient'
 assert_eq '-200' "$OUT" 'balance request still prints negative balance when insufficient'
 assert_contains "$STDERR" 'does not have enough time' 'balance request warns when insufficient'
 
-run "$SBANK" balance request -c cluster-a -a project-a -t 1200 -v
+run "$SBANK" balance request -c cluster-a -a testacct -t 1200 -v
 assert_rc 1 'balance request -v returns non-zero when insufficient'
 assert_contains "$OUT" "job won't run successfully" 'balance request -v prints warning with fixed spelling'
 
@@ -698,7 +679,7 @@ FAKE_DEFAULT_ACCOUNT='                              ' run "$SBANK" balance reque
 assert_rc 1 'balance request fails cleanly on 30-space empty default account'
 assert_contains "$STDERR" 'no default account configured' 'balance request explains missing default account'
 
-export FAKE_BALANCE=100
+export FAKE_BALANCE_MINS=6000
 run "$SBANK" balance checkscript -c cluster-a -s "$JOB_TASKS"
 assert_rc 0 'balance checkscript succeeds for task script'
 assert_eq '92' "$OUT" 'balance checkscript estimates script and checks remaining balance'
@@ -723,14 +704,14 @@ run "$SBANK" balance checkscript -c cluster-a -s "$JOB_MISSING_SIZE"
 assert_rc 1 'balance checkscript rejects script missing both -n and -N'
 assert_contains "$STDERR" 'at least one of tasks (-n) or nodes (-N)' 'balance checkscript explains missing size'
 
-export FAKE_BALANCE=100
+export FAKE_BALANCE_MINS=6000
 reset_log
 run "$SBANK" submit -s "$JOB_TASKS"
 assert_rc 0 'submit completes when mock balance check succeeds'
 assert_log_contains 'sbatch ' 'submit invokes sbatch'
 assert_log_contains "$JOB_TASKS" 'submit passes script path to backend commands'
 
-export FAKE_BALANCE=1
+export FAKE_BALANCE_MINS=60
 reset_log
 run "$SBANK" submit -s "$JOB_TASKS"
 assert_rc 1 'submit aborts when balance checkscript fails'
@@ -770,171 +751,127 @@ assert_log_not_contains 'modify account' 'refund does not mutate account when jo
 run "$SBANK" refund job -j 0
 assert_rc 1 'refund rejects non-positive job ids'
 
-# Exercise the real Perl balance helper with deterministic Slurm command data.
-BALANCE_HELPER="$SOURCE_DIR/_sbank-balance.pl"
+# Exercise sbank balance statement end-to-end with deterministic Slurm command data.
 reset_log
-run perl "$BALANCE_HELPER" -c localcluster -b project-a
-assert_rc 0 'Perl balance helper raw-balance query succeeds'
-assert_eq '90' "$OUT" 'Perl balance helper converts minute limit and ignores per-user GrpCPUMins row'
-assert_log_contains 'format=Account,User,GrpCPUMins' 'Perl balance helper queries Account,User,GrpCPUMins'
+run "$SBANK" balance statement -c localcluster -b project-a
+assert_rc 0 'balance statement raw-balance query succeeds'
+assert_eq '90' "$OUT" 'balance statement converts minute limit and ignores per-user GrpCPUMins row'
+assert_log_contains 'format=Account,User,GrpCPUMins' 'balance statement queries Account,User,GrpCPUMins'
 
-run perl "$BALANCE_HELPER" -c localcluster -a project-a -u alice
-assert_rc 0 'Perl balance helper named-account report succeeds'
-assert_contains "$OUT" 'PROJECT-A' 'Perl balance helper normalizes account names'
-assert_contains "$OUT" 'alice *' 'Perl balance helper highlights selected user in -a -u mode'
-assert_contains "$OUT" 'bob' 'Perl balance helper includes second account user'
-assert_contains "$OUT" '100' 'Perl balance helper formats account limit in hours'
-assert_contains "$OUT" '90' 'Perl balance helper formats available hours'
+run "$SBANK" balance statement -c localcluster -a project-a -u alice
+assert_rc 0 'balance statement named-account report succeeds'
+assert_contains "$OUT" 'PROJECT-A' 'balance statement normalizes account names'
+assert_contains "$OUT" 'alice *' 'balance statement highlights selected user in -a -u mode'
+assert_contains "$OUT" 'bob' 'balance statement includes second account user'
+assert_contains "$OUT" '100' 'balance statement formats account limit in hours'
+assert_contains "$OUT" '90' 'balance statement formats available hours'
 
-run perl "$BALANCE_HELPER" -c localcluster -u alice
-assert_rc 0 'Perl balance helper default scenario (all users in user accounts) succeeds'
-assert_contains "$OUT" 'PROJECT-A' 'Perl balance helper default scenario includes PROJECT-A'
-assert_contains "$OUT" 'PROJECT-B' 'Perl balance helper default scenario includes PROJECT-B'
-assert_contains "$OUT" 'alice *' 'Perl balance helper default scenario highlights selected user'
-assert_contains "$OUT" 'bob' 'Perl balance helper default scenario includes peer user bob'
-assert_contains "$OUT" 'charlie' 'Perl balance helper default scenario includes peer user charlie'
-assert_not_contains "$OUT" 'ROOT' 'Perl balance helper default scenario excludes unrelated ROOT account'
+run "$SBANK" balance statement -c localcluster -u alice
+assert_rc 0 'balance statement default scenario (all users in user accounts) succeeds'
+assert_contains "$OUT" 'PROJECT-A' 'balance statement default scenario includes PROJECT-A'
+assert_contains "$OUT" 'PROJECT-B' 'balance statement default scenario includes PROJECT-B'
+assert_contains "$OUT" 'alice *' 'balance statement default scenario highlights selected user'
+assert_contains "$OUT" 'bob' 'balance statement default scenario includes peer user bob'
+assert_contains "$OUT" 'charlie' 'balance statement default scenario includes peer user charlie'
+assert_not_contains "$OUT" 'ROOT' 'balance statement default scenario excludes unrelated ROOT account'
 
-run perl "$BALANCE_HELPER" -c localcluster -A
-assert_rc 0 'Perl balance helper all-account report succeeds'
-assert_contains "$OUT" 'PROJECT-B' 'Perl balance helper reports multiple accounts'
-assert_contains "$OUT" 'charlie' 'Perl balance helper reports users across accounts'
+run "$SBANK" balance statement -c localcluster -A
+assert_rc 0 'balance statement all-account report succeeds'
+assert_contains "$OUT" 'PROJECT-B' 'balance statement reports multiple accounts'
+assert_contains "$OUT" 'charlie' 'balance statement reports users across accounts'
 
-FAKE_OMIT_ROOT=1 run perl "$BALANCE_HELPER" -c localcluster -A
-assert_rc 0 'Perl balance helper -A succeeds when ROOT account is absent'
-assert_contains "$OUT" 'PROJECT-A' 'Perl balance helper -A without ROOT prints PROJECT-A'
-assert_contains "$OUT" 'PROJECT-B' 'Perl balance helper -A without ROOT prints PROJECT-B'
-assert_contains "$(printf '%s\n' "$OUT" | sed -n '3p')" 'PROJECT-A' 'Perl balance helper -A without ROOT emits no phantom blank row'
-
-reset_log
-run perl "$BALANCE_HELPER" -c localcluster -u alice -U
-assert_rc 0 'Perl balance helper user-only report succeeds'
-assert_contains "$OUT" 'alice' 'Perl balance helper user-only report includes selected user'
-assert_contains "$OUT" 'PROJECT-A' 'Perl balance helper user-only report includes first membership'
-assert_contains "$OUT" 'PROJECT-B' 'Perl balance helper user-only report includes second membership'
-assert_not_contains "$OUT" 'bob' 'Perl balance helper -U -u alice excludes bob'
-assert_log_contains 'sshare -hp -M localcluster -u alice -A PROJECT-A,PROJECT-B' 'Perl balance helper -U passes -u to sshare'
+FAKE_OMIT_ROOT=1 run "$SBANK" balance statement -c localcluster -A
+assert_rc 0 'balance statement -A succeeds when ROOT account is absent'
+assert_contains "$OUT" 'PROJECT-A' 'balance statement -A without ROOT prints PROJECT-A'
+assert_contains "$OUT" 'PROJECT-B' 'balance statement -A without ROOT prints PROJECT-B'
+assert_contains "$(printf '%s\n' "$OUT" | sed -n '3p')" 'PROJECT-A' 'balance statement -A without ROOT emits no phantom blank row'
 
 reset_log
-run perl "$BALANCE_HELPER" -c localcluster -u bob -U
-assert_rc 0 'Perl balance helper -U -u bob succeeds'
-assert_contains "$OUT" 'bob' 'Perl balance helper -U -u bob includes bob'
-assert_contains "$OUT" 'PROJECT-A' 'Perl balance helper -U -u bob includes PROJECT-A'
-assert_not_contains "$OUT" 'alice' 'Perl balance helper -U -u bob excludes alice'
-assert_not_contains "$OUT" 'PROJECT-B' 'Perl balance helper -U -u bob excludes PROJECT-B'
-assert_log_contains 'sshare -hp -M localcluster -u bob -A PROJECT-A' 'Perl balance helper -U -u bob filters sshare by bob'
+run "$SBANK" balance statement -c localcluster -u alice -U
+assert_rc 0 'balance statement user-only report succeeds'
+assert_contains "$OUT" 'alice' 'balance statement user-only report includes selected user'
+assert_contains "$OUT" 'PROJECT-A' 'balance statement user-only report includes first membership'
+assert_contains "$OUT" 'PROJECT-B' 'balance statement user-only report includes second membership'
+assert_not_contains "$OUT" 'bob' 'balance statement -U -u alice excludes bob'
+assert_log_contains 'sshare -hp -M localcluster -u alice -A PROJECT-A,PROJECT-B' 'balance statement -U passes -u to sshare'
 
 reset_log
-run perl "$BALANCE_HELPER" -c localcluster -U -a project-a -u alice
-assert_rc 0 'Perl balance helper -U -a project-a succeeds'
-assert_contains "$OUT" 'PROJECT-A' 'Perl balance helper -U -a includes requested account'
-assert_contains "$OUT" 'alice' 'Perl balance helper -U -a includes selected user'
-assert_not_contains "$OUT" 'bob' 'Perl balance helper -U -a excludes other users in account'
-assert_not_contains "$OUT" 'PROJECT-B' 'Perl balance helper -U -a excludes other accounts'
-assert_log_contains 'accounts=PROJECT-A users=alice' 'Perl balance helper -U -a queries sacctmgr with account and user'
-assert_log_contains 'sshare -hp -M localcluster -u alice -A PROJECT-A' 'Perl balance helper -U -a queries sshare with -u and -A'
-
-run perl "$BALANCE_HELPER" -c localcluster -U -a project-a -u charlie
-if [ "$RC" -ne 0 ]; then ok 'Perl balance helper -U -a rejects non-member user'; else not_ok 'Perl balance helper -U -a rejects non-member user' 'expected non-zero status'; fi
-assert_contains "$STDERR" "has no association with account 'PROJECT-A'" 'Perl balance helper -U -a explains missing association'
+run "$SBANK" balance statement -c localcluster -u bob -U
+assert_rc 0 'balance statement -U -u bob succeeds'
+assert_contains "$OUT" 'bob' 'balance statement -U -u bob includes bob'
+assert_contains "$OUT" 'PROJECT-A' 'balance statement -U -u bob includes PROJECT-A'
+assert_not_contains "$OUT" 'alice' 'balance statement -U -u bob excludes alice'
+assert_not_contains "$OUT" 'PROJECT-B' 'balance statement -U -u bob excludes PROJECT-B'
+assert_log_contains 'sshare -hp -M localcluster -u bob -A PROJECT-A' 'balance statement -U -u bob filters sshare by bob'
 
 reset_log
-run perl "$BALANCE_HELPER" -c localcluster -a project-a -s 2026-01-01
-assert_rc 0 'Perl balance helper historical sreport mode succeeds'
-assert_contains "$OUT" 'User/Account Utilisation' 'Perl balance helper historical mode uses historical header'
-assert_contains "$OUT" 'alice' 'Perl balance helper historical mode parses user usage'
-assert_log_contains 'sreport -t minutes -np cluster AccountUtilizationByUser' 'Perl balance helper invokes sreport for historical mode'
+run "$SBANK" balance statement -c localcluster -U -a project-a -u alice
+assert_rc 0 'balance statement -U -a project-a succeeds'
+assert_contains "$OUT" 'PROJECT-A' 'balance statement -U -a includes requested account'
+assert_contains "$OUT" 'alice' 'balance statement -U -a includes selected user'
+assert_not_contains "$OUT" 'bob' 'balance statement -U -a excludes other users in account'
+assert_not_contains "$OUT" 'PROJECT-B' 'balance statement -U -a excludes other accounts'
+assert_log_contains 'accounts=PROJECT-A users=alice' 'balance statement -U -a queries sacctmgr with account and user'
+assert_log_contains 'sshare -hp -M localcluster -u alice -A PROJECT-A' 'balance statement -U -a queries sshare with -u and -A'
 
-run perl "$BALANCE_HELPER" -c localcluster -U -u alice -s 2026-01-01
-assert_rc 0 'Perl balance helper -U -s historical user-only report succeeds'
-assert_contains "$OUT" 'User/Account Utilisation' 'Perl balance helper -U -s uses historical header'
-assert_contains "$OUT" 'alice' 'Perl balance helper -U -s includes selected user'
-assert_contains "$OUT" 'PROJECT-A' 'Perl balance helper -U -s includes PROJECT-A'
-assert_contains "$OUT" 'PROJECT-B' 'Perl balance helper -U -s includes PROJECT-B'
-assert_not_contains "$OUT" 'bob' 'Perl balance helper -U -s excludes bob'
-assert_not_contains "$OUT" 'charlie' 'Perl balance helper -U -s excludes charlie'
+run "$SBANK" balance statement -c localcluster -U -a project-a -u charlie
+if [ "$RC" -ne 0 ]; then ok 'balance statement -U -a rejects non-member user'; else not_ok 'balance statement -U -a rejects non-member user' 'expected non-zero status'; fi
+assert_contains "$STDERR" "has no association with account 'PROJECT-A'" 'balance statement -U -a explains missing association'
 
-FAKE_SSHARE_EXTRA_DELETED=1 run perl "$BALANCE_HELPER" -c localcluster -A
-assert_rc 0 'Perl balance helper ignores deleted account rows in sshare'
-assert_not_contains "$OUT" 'DELETED-ACCT' 'Perl balance helper filters deleted account from sshare output'
-assert_not_contains "$OUT" 'ghost' 'Perl balance helper filters deleted account user from sshare output'
+reset_log
+run "$SBANK" balance statement -c localcluster -a project-a -s 2026-01-01
+assert_rc 0 'balance statement historical sreport mode succeeds'
+assert_contains "$OUT" 'User/Account Utilisation' 'balance statement historical mode uses historical header'
+assert_contains "$OUT" 'alice' 'balance statement historical mode parses user usage'
+assert_log_contains 'sreport -t minutes -np cluster AccountUtilizationByUser' 'balance statement invokes sreport for historical mode'
 
-FAKE_SREPORT_EXTRA_DELETED=1 run perl "$BALANCE_HELPER" -c localcluster -A -s 2026-01-01
-assert_rc 0 'Perl balance helper ignores deleted account rows in sreport'
-assert_not_contains "$OUT" 'DELETED-ACCT' 'Perl balance helper filters deleted account from sreport output'
-assert_not_contains "$OUT" 'ghost' 'Perl balance helper filters deleted account user from sreport output'
+run "$SBANK" balance statement -c localcluster -U -u alice -s 2026-01-01
+assert_rc 0 'balance statement -U -s historical user-only report succeeds'
+assert_contains "$OUT" 'User/Account Utilisation' 'balance statement -U -s uses historical header'
+assert_contains "$OUT" 'alice' 'balance statement -U -s includes selected user'
+assert_contains "$OUT" 'PROJECT-A' 'balance statement -U -s includes PROJECT-A'
+assert_contains "$OUT" 'PROJECT-B' 'balance statement -U -s includes PROJECT-B'
+assert_not_contains "$OUT" 'bob' 'balance statement -U -s excludes bob'
+assert_not_contains "$OUT" 'charlie' 'balance statement -U -s excludes charlie'
 
-FAKE_INCLUDE_UNLIMITED=1 run perl "$BALANCE_HELPER" -c localcluster -b unlimited
-assert_rc 0 'Perl balance helper -b on unlimited account succeeds'
-assert_eq 'N/A' "$OUT" 'Perl balance helper -b reports N/A for unlimited account'
+FAKE_SSHARE_EXTRA_DELETED=1 run "$SBANK" balance statement -c localcluster -A
+assert_rc 0 'balance statement ignores deleted account rows in sshare'
+assert_not_contains "$OUT" 'DELETED-ACCT' 'balance statement filters deleted account from sshare output'
+assert_not_contains "$OUT" 'ghost' 'balance statement filters deleted account user from sshare output'
 
-run perl "$BALANCE_HELPER" -c localcluster -b missing
-if [ "$RC" -ne 0 ]; then ok 'Perl balance helper rejects unknown accounts'; else not_ok 'Perl balance helper rejects unknown accounts' 'expected non-zero status'; fi
-assert_contains "$STDERR" "account 'MISSING' doesn't exist" 'Perl balance helper explains unknown-account error'
+FAKE_SREPORT_EXTRA_DELETED=1 run "$SBANK" balance statement -c localcluster -A -s 2026-01-01
+assert_rc 0 'balance statement ignores deleted account rows in sreport'
+assert_not_contains "$OUT" 'DELETED-ACCT' 'balance statement filters deleted account from sreport output'
+assert_not_contains "$OUT" 'ghost' 'balance statement filters deleted account user from sreport output'
 
-run perl "$BALANCE_HELPER" -c localcluster -b project-a -s 2026-01-01
-if [ "$RC" -ne 0 ]; then ok 'Perl balance helper rejects historical raw-balance mode'; else not_ok 'Perl balance helper rejects historical raw-balance mode' 'expected non-zero status'; fi
-assert_contains "$STDERR" "doesn't make sense for the unformatted balance query" 'Perl balance helper explains incompatible options'
+FAKE_INCLUDE_UNLIMITED=1 run "$SBANK" balance statement -c localcluster -b unlimited
+assert_rc 0 'balance statement -b on unlimited account succeeds'
+assert_eq 'N/A' "$OUT" 'balance statement -b reports N/A for unlimited account'
 
-run perl "$BALANCE_HELPER" -c 'localcluster;id' -b project-a
-if [ "$RC" -ne 0 ]; then ok 'Perl balance helper rejects command injection on -c'; else not_ok 'Perl balance helper rejects command injection on -c' 'expected non-zero status'; fi
-assert_contains "$STDERR" 'invalid cluster name' 'Perl balance helper reports invalid cluster name'
+run "$SBANK" balance statement -c localcluster -b missing
+if [ "$RC" -ne 0 ]; then ok 'balance statement rejects unknown accounts'; else not_ok 'balance statement rejects unknown accounts' 'expected non-zero status'; fi
+assert_contains "$STDERR" "account 'MISSING' doesn't exist" 'balance statement explains unknown-account error'
 
-run perl "$BALANCE_HELPER" -c localcluster -u 'alice;id' -U
-if [ "$RC" -ne 0 ]; then ok 'Perl balance helper rejects command injection on -u'; else not_ok 'Perl balance helper rejects command injection on -u' 'expected non-zero status'; fi
-assert_contains "$STDERR" 'invalid username' 'Perl balance helper reports invalid username'
+run "$SBANK" balance statement -c localcluster -b project-a -s 2026-01-01
+if [ "$RC" -ne 0 ]; then ok 'balance statement rejects historical raw-balance mode'; else not_ok 'balance statement rejects historical raw-balance mode' 'expected non-zero status'; fi
+assert_contains "$STDERR" "doesn't make sense for the unformatted balance query" 'balance statement explains incompatible options'
 
-CPU_HELPER="$SOURCE_DIR/_sbank-common-cpu_hrs.pl"
-run perl "$CPU_HELPER" -M localcluster -i day -t hours
-assert_rc 0 'CPU-hours helper day report succeeds'
-assert_contains "$OUT" 'Cores =     32' 'CPU-hours helper parses total core count'
-assert_contains "$OUT" 'Period = day' 'CPU-hours helper reports requested interval'
-assert_contains "$OUT" '768 hrs' 'CPU-hours helper calculates daily available CPU hours'
+run "$SBANK" balance statement -c 'localcluster;id' -b project-a
+if [ "$RC" -ne 0 ]; then ok 'balance statement rejects command injection on -c'; else not_ok 'balance statement rejects command injection on -c' 'expected non-zero status'; fi
+assert_contains "$STDERR" 'invalid cluster name' 'balance statement reports invalid cluster name'
 
-run perl "$CPU_HELPER" -M localcluster -p debug -i week -t minutes
-assert_rc 0 'CPU-hours helper week/minutes report succeeds'
-assert_contains "$OUT" 'Partition = debug' 'CPU-hours helper forwards and reports partition'
-assert_contains "$OUT" '322,560 mins' 'CPU-hours helper formats weekly CPU minutes'
+run "$SBANK" balance statement -c localcluster -u 'alice;id' -U
+if [ "$RC" -ne 0 ]; then ok 'balance statement rejects command injection on -u'; else not_ok 'balance statement rejects command injection on -u' 'expected non-zero status'; fi
+assert_contains "$STDERR" 'invalid username' 'balance statement reports invalid username'
 
-run perl "$CPU_HELPER" -M localcluster -i month -t seconds
-assert_rc 0 'CPU-hours helper month/seconds report succeeds'
-assert_contains "$OUT" 'Period = month' 'CPU-hours helper reports month interval'
-assert_contains "$OUT" '82,944,000 secs' 'CPU-hours helper calculates monthly available CPU seconds'
+FAKE_SINFO_CPUS_OUTPUT=$'CLUSTER: cluster-a\n0/0/0/16\nCLUSTER: cluster-b\nMALFORMED' run "$SBANK" cluster cpuhrs -c all
+if [ "$RC" -ne 0 ]; then ok 'cluster cpuhrs fails on malformed cluster core line without reusing stale n_cores'; else not_ok 'cluster cpuhrs fails on malformed cluster core line without reusing stale n_cores' 'expected non-zero status'; fi
+assert_contains "$STDERR" 'Unable to read the number of cores' 'cluster cpuhrs reports unreadable core count'
+assert_not_contains "$OUT" 'Cluster = cluster-b' 'cluster cpuhrs does not reuse prior cluster n_cores for cluster-b'
 
-run perl "$CPU_HELPER" -M localcluster -i year -t all
-assert_rc 0 'CPU-hours helper year/all report succeeds'
-assert_contains "$OUT" 'Period = year' 'CPU-hours helper reports year interval'
-assert_contains "$OUT" '280,320 hrs' 'CPU-hours helper calculates yearly hours in all mode'
-assert_contains "$OUT" '16,819,200 mins' 'CPU-hours helper calculates yearly minutes in all mode'
-assert_contains "$OUT" '1,009,152,000 secs' 'CPU-hours helper calculates yearly seconds in all mode'
-
-run perl "$CPU_HELPER" -M all -i day -t hours
-assert_rc 0 'CPU-hours helper multi-cluster report succeeds'
-assert_contains "$OUT" 'Cluster = cluster-a' 'CPU-hours helper parses first federated cluster'
-assert_contains "$OUT" 'Cluster = cluster-b' 'CPU-hours helper parses second federated cluster'
-assert_contains "$OUT" '384 hrs' 'CPU-hours helper calculates first cluster capacity'
-assert_contains "$OUT" '768 hrs' 'CPU-hours helper calculates second cluster capacity'
-
-run perl "$CPU_HELPER" -M localcluster -i century -t hours
-if [ "$RC" -ne 0 ]; then ok 'CPU-hours helper rejects invalid interval'; else not_ok 'CPU-hours helper rejects invalid interval' 'expected non-zero status'; fi
-assert_contains "$OUT" 'Usage:' 'CPU-hours helper prints usage on invalid interval'
-
-run perl "$CPU_HELPER" -M localcluster -i day -t fortnights
-if [ "$RC" -ne 0 ]; then ok 'CPU-hours helper rejects invalid display period'; else not_ok 'CPU-hours helper rejects invalid display period' 'expected non-zero status'; fi
-assert_contains "$OUT" 'Usage:' 'CPU-hours helper prints usage on invalid display period'
-
-FAKE_SINFO_CPUS_OUTPUT=$'CLUSTER: cluster-a\n0/0/0/16\nCLUSTER: cluster-b\nMALFORMED' run perl "$CPU_HELPER" -M all -i day -t hours
-if [ "$RC" -ne 0 ]; then ok 'CPU-hours helper fails on malformed cluster core line without reusing stale n_cores'; else not_ok 'CPU-hours helper fails on malformed cluster core line without reusing stale n_cores' 'expected non-zero status'; fi
-assert_contains "$STDERR" 'Unable to read the number of cores' 'CPU-hours helper reports unreadable core count'
-assert_not_contains "$OUT" 'Cluster = cluster-b' 'CPU-hours helper does not reuse prior cluster n_cores for cluster-b'
-
-run perl "$CPU_HELPER" -M 'localcluster;id' -i day -t hours
-if [ "$RC" -ne 0 ]; then ok 'CPU-hours helper rejects command injection on -M'; else not_ok 'CPU-hours helper rejects command injection on -M' 'expected non-zero status'; fi
-assert_contains "$STDERR" 'invalid cluster name' 'CPU-hours helper reports invalid cluster name'
-
-run perl "$CPU_HELPER" -M localcluster -p 'debug;id' -i day -t hours
-if [ "$RC" -ne 0 ]; then ok 'CPU-hours helper rejects command injection on -p'; else not_ok 'CPU-hours helper rejects command injection on -p' 'expected non-zero status'; fi
-assert_contains "$STDERR" 'invalid partition' 'CPU-hours helper reports invalid partition'
+run "$SBANK" cluster cpuhrs -c 'localcluster;id'
+if [ "$RC" -ne 0 ]; then ok 'cluster cpuhrs rejects command injection on -c'; else not_ok 'cluster cpuhrs rejects command injection on -c' 'expected non-zero status'; fi
+assert_contains "$STDERR" 'invalid cluster name' 'cluster cpuhrs reports invalid cluster name'
 
 printf '1..%d\n' "$TESTS"
 if [ "$FAILURES" -ne 0 ]; then

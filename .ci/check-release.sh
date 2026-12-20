@@ -3,9 +3,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 release_version=$(cat VERSION)
 version=$(sed 's/^slurm-bank-//' VERSION)
-shell_version=$(sed -n 's/^SBANK_VERSION=//p' src/sbank-version)
+go_version=$(sed -n 's/^var Version = "\(.*\)"$/\1/p' internal/cli/cli.go)
 rpm_version=$(awk '/^Version:/ { print $2 }' slurm-bank.spec)
-test "$version" = "$shell_version"
+test "$version" = "$go_version"
 test "$version" = "$rpm_version"
 if tag=$(git describe --exact-match --tags --match 'slurm-bank-*' HEAD 2>/dev/null); then
     test "$tag" = "$release_version"
@@ -22,6 +22,6 @@ archive=$(mktemp -d)
 trap 'rm -rf "$archive"' EXIT
 tar -xzf "artifacts/slurm-bank-$version.tar.gz" -C "$archive"
 test -f "$archive/slurm-bank-$version/slurm-bank.spec"
-test -f "$archive/slurm-bank-$version/src/sbank-bank-common"
-test -e "$archive/slurm-bank-$version/src/shflags"
+test -f "$archive/slurm-bank-$version/go.mod"
+test -f "$archive/slurm-bank-$version/cmd/sbank/main.go"
 make -C "$archive/slurm-bank-$version" build

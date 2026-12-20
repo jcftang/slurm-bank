@@ -77,11 +77,12 @@ echo 'PASS: adding credit releases the same held job'
 # real CLI process against the running database. It must refuse to mutate.
 before=$(account_cpu)
 (
-    export SLURMBANK_DIR=/usr/local/bin
-    . /usr/local/bin/sbank-common
-    . /usr/local/bin/sbank-bank-common
-    FLAGS_cluster=$cluster FLAGS_account=$account
-    sbank_acquire_lock
+    lock_id=$(printf '%s' "${cluster}|${account}" | LC_ALL=C tr '[:upper:]' '[:lower:]')
+    lock_key=$(printf '%s' "${lock_id}" | LC_ALL=C tr -c 'a-z0-9_.-' '_' | cut -c1-120)
+    lock_sum=$(printf '%s' "${lock_id}" | cksum | awk '{print $1}')
+    mkdir -p "$SLURMBANK_LOCK_DIR"
+    exec 9>"${SLURMBANK_LOCK_DIR}/sbank.${lock_key}.${lock_sum}.lock"
+    flock -n 9
     if sbank deposit -c "$cluster" -a "$account" -t 1 > /tmp/contended.out 2>&1; then
         echo 'Concurrent deposit unexpectedly succeeded' >&2
         exit 1
@@ -90,6 +91,50 @@ before=$(account_cpu)
 )
 test "$(account_cpu)" = "$before"
 echo 'PASS: concurrent mutation is rejected without changing the limit'
+
+# Verify RFC-001 features against live Slurm: JSON output, audit log + refund dedup, expire -r all
+export SLURMBANK_AUDIT_LOG=/tmp/sbank-ci-audit.jsonl
+rm -f "$SLURMBANK_AUDIT_LOG"
+sbank balance statement -c "$cluster" -a "$account" -r gres/gpu --format json | grep -q '"tres": "gres/gpu"'
+echo 'PASS: sbank balance statement -r gres/gpu --format json succeeds'
+sbank refund job -c "$cluster" -a "$account" -j "$first" -r gres/gpu --reason "ci-refund"
+grep -q '"op":"refund"' "$SLURMBANK_AUDIT_LOG"
+if sbank refund job -c "$cluster" -a "$account" -j "$first" -r gres/gpu > /tmp/dup-refund.out 2>&1; then
+    echo 'Duplicate refund unexpectedly succeeded' >&2
+    exit 1
+fi
+grep -q 'already refunded' /tmp/dup-refund.out
+echo 'PASS: audit log records refund and rejects duplicate refund'
+sbank project expire -c "$cluster" -a "$account" -r all --reason "ci-expire"
+test "$(account_cpu)" = 0
+wait_for gpu_synced 0
+echo 'PASS: project expire -r all zeroes CPU and GPU limits'
+
+# Verify Gold/MAM/SGE account management features against live Slurm
+subacct=ci-sub
+sbank project create -c "$cluster" -a "$subacct" --parent "$account" --org ci-org --desc "CI Subaccount" --fairshare 10
+sbank project modify -c "$cluster" -a "$subacct" --maxjobs 10 --fairshare 20
+sbank deposit -c "$cluster" -a "$account" -t 5 --reason "ci-seed"
+sbank transfer -c "$cluster" --from "$account" --to "$subacct" -t 2 --reason "ci-transfer"
+test "$(account_cpu)" = 180
+echo 'PASS: sub-account creation, modify, and atomic transfer succeed'
+
+sbank project coordinator add -a "$subacct" -u sbankci
+sbank project coordinator list -a "$subacct" -F json | grep -q '"sbankci"'
+sbank project coordinator del -a "$subacct" -u sbankci
+echo 'PASS: coordinator add/list/del succeed'
+
+sbank project suspend -c "$cluster" -a "$account" --reason "ci-suspend"
+sbank project resume -c "$cluster" -a "$account" --reason "ci-resume"
+echo 'PASS: project suspend and resume succeed'
+
+sbank balance statement -c "$cluster" -a "$account" --committed -F json | grep -q '"running"'
+sbank cluster weights -c "$cluster" -F json | grep -q '"partition"'
+sbank audit list -c "$cluster" -a "$account" --op transfer_out -F json | grep -q '"op": "transfer_out"'
+echo 'PASS: balance --committed, cluster weights, and audit list succeed'
+
+sbank user modify -c "$cluster" -a "$account" -u sbankci --maxjobs 5
+sbank project delete -c "$cluster" -a "$subacct" --parent "$account"
 sbank project delete -c "$cluster" -a "$account"
 test -z "$(account_cpu)"
-echo 'PASS: test account is removed'
+echo 'PASS: test accounts are removed'

@@ -13,9 +13,19 @@ finish() {
     status=$?
     trap - EXIT
     squeue -a -o '%.18i %.9P %.8j %.8u %.2t %.10M %.6D %R' > /artifacts/squeue.log 2>&1 || true
+    sinfo -Nl > /artifacts/sinfo.log 2>&1 || true
     sacctmgr -nP list associations > /artifacts/associations.log 2>&1 || true
     sshare -a -l > /artifacts/sshare.log 2>&1 || true
     cp /var/log/slurm/*.log /artifacts/ 2>/dev/null || true
+    chmod -R a+rX /artifacts 2>/dev/null || true
+    if [[ $status -ne 0 ]]; then
+        for f in /artifacts/*console.log /artifacts/slurm*.log /artifacts/sinfo.log /artifacts/mariadb.log /artifacts/munge.log; do
+            if [[ -s "$f" ]]; then
+                printf '=== %s (tail) ===\n' "$f" >&2
+                tail -n 40 "$f" >&2 || true
+            fi
+        done
+    fi
     if ((${#pids[@]})); then kill "${pids[@]}" 2>/dev/null || true; fi
     exit "$status"
 }
@@ -82,6 +92,7 @@ SelectTypeParameters=CR_CPU
 SlurmdParameters=config_overrides
 PriorityType=priority/multifactor
 PriorityDecayHalfLife=0
+PriorityUsageResetPeriod=YEARLY
 AccountingStorageType=accounting_storage/slurmdbd
 AccountingStorageHost=sbank-ci
 AccountingStorageTRES=gres/gpu
