@@ -179,7 +179,13 @@ pub fn round_secs_to_hours(total_secs: i64, overflow_msg: str) -> i64 fails { Ba
     if total_secs > MAX_INT - 1800 {
         fail bank_err(overflow_msg)
     }
-    let hours = (total_secs + 1800) / 3600
+    let q = total_secs / 3600
+    let r = total_secs % 3600
+    let hours = if r > 1800 || (r == 1800 && (q % 2) != 0) {
+        q + 1
+    } else {
+        q
+    }
     if hours == 0 {
         return 1
     }

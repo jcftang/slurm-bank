@@ -121,7 +121,17 @@ pub fn is_valid_strict_token(s: str) -> bool {
 }
 
 fn is_unicode_space_char(c: u32) -> bool {
-    c == 0x20 || c == 0x09 || c == 0x0a || c == 0x0b || c == 0x0c || c == 0x0d || c == 0x85 || c == 0xa0
+    c == 0x20
+        || (c >= 0x09 && c <= 0x0d)
+        || c == 0x85
+        || c == 0xa0
+        || c == 0x1680
+        || (c >= 0x2000 && c <= 0x200a)
+        || c == 0x2028
+        || c == 0x2029
+        || c == 0x202f
+        || c == 0x205f
+        || c == 0x3000
 }
 
 pub fn validate_identifier(value: str, label: str) fails { BankError } {
@@ -327,48 +337,97 @@ pub fn require_cluster_and_account(cluster: str, account: str) fails { BankError
     require_flag(account, "account")?
 }
 
-/// Round non-negative decimal string half-away-from-zero (matching Go math.Round).
+fn is_signed_int_str(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let start: u64 = 0
+    if s.byte(0) == '+' || s.byte(0) == '-' {
+        start = 1
+    }
+    if start >= s.len() {
+        return false
+    }
+    for i in start..s.len() {
+        if !is_ascii_digit(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+fn round_f64_to_i64(f: f64) -> i64 {
+    if !std.f64.is_finite(f) {
+        return 0
+    }
+    let r = std.f64.round_ties_even(f)
+    if r >= 9223372036854775808.0 {
+        return MAX_INT
+    }
+    if r <= -9223372036854775808.0 {
+        return std.i64.MIN
+    }
+    r.to_i64()
+}
+
+fn div_60_round_half_even(val: i64) -> i64 {
+    let q = val / 60
+    let r = val % 60
+    if r > 30 || (r == 30 && (q % 2) != 0) {
+        return q + 1
+    }
+    if r < -30 || (r == -30 && (q % 2) != 0) {
+        return q - 1
+    }
+    q
+}
+
+/// Round numeric string using IEEE round-half-to-even (matching Perl sprintf("%.0f")).
+/// Pure base-10 integers are parsed directly as i64 to avoid f64 53-bit precision loss.
 pub fn round_float_str(s: str) -> i64 {
-    if !is_decimal_number(s) {
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
         return 0
     }
-    let f = std.num.parse_f64(s) ?? 0.0
-    if f <= 0.0 {
-        return 0
+    if is_signed_int_str(trimmed) {
+        return std.num.parse_i64(trimmed) catch {
+            std.Malformed { .. } => 0
+            std.Overflow { .. } => {
+                if trimmed.starts_with("-") {
+                    std.i64.MIN
+                } else {
+                    MAX_INT
+                }
+            }
+        }
     }
-    let r = f + 0.5
-    if r >= 9223372036854775807.0 {
-        return MAX_INT
+    let f = std.num.parse_f64(trimmed) catch {
+        std.Malformed { .. } => return 0
     }
-    r.to_i64()
+    round_f64_to_i64(f)
 }
 
-/// Convert minutes to rounded whole hours (half away from zero, matching Go math.Round(mins/60.0)).
+/// Convert minutes to rounded whole hours using IEEE round-half-to-even (overflow-safe for all i64).
 pub fn mins_to_hrs(mins: i64) -> i64 {
-    if mins == 0 {
-        return 0
-    }
-    if mins > 0 {
-        return (mins + 30) / 60
-    }
-    let neg_abs = 0 - mins
-    0 - ((neg_abs + 30) / 60)
+    div_60_round_half_even(mins)
 }
 
-/// Convert seconds to rounded whole minutes (half away from zero).
+/// Convert seconds to rounded whole minutes using IEEE round-half-to-even (overflow-safe).
 pub fn secs_to_mins_rounded(s: str) -> i64 {
-    if !is_decimal_number(s) {
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
         return 0
     }
-    let f = std.num.parse_f64(s) ?? 0.0
-    if f <= 0.0 {
-        return 0
+    if is_signed_int_str(trimmed) {
+        let secs_opt: Option<i64> = try std.num.parse_i64(trimmed)
+        if secs_opt is .Some(secs) {
+            return div_60_round_half_even(secs)
+        }
     }
-    let r = (f / 60.0) + 0.5
-    if r >= 9223372036854775807.0 {
-        return MAX_INT
+    let f = std.num.parse_f64(trimmed) catch {
+        std.Malformed { .. } => return 0
     }
-    r.to_i64()
+    round_f64_to_i64(f / 60.0)
 }
 
 /// Split string on the first occurrence of sep.

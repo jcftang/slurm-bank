@@ -60,8 +60,16 @@ test "billing_weights_and_round_secs" {
     assert round_secs_to_hours(0, "ovf")? == 1
     assert round_secs_to_hours(1799, "ovf")? == 1
     assert round_secs_to_hours(1800, "ovf")? == 1
+    assert round_secs_to_hours(1801, "ovf")? == 1
     assert round_secs_to_hours(5399, "ovf")? == 1
     assert round_secs_to_hours(5400, "ovf")? == 2
+    assert round_secs_to_hours(9000, "ovf")? == 2
+    assert round_secs_to_hours(9001, "ovf")? == 3
+    assert round_secs_to_hours(12600, "ovf")? == 4
+    assert round_secs_to_hours(16200, "ovf")? == 4
+    assert round_secs_to_hours(MAX_INT - 1800, "ovf")? == 2562047788015215
     assert (try round_secs_to_hours(-1, "ovf")).is_err()
+    assert (try round_secs_to_hours(std.i64.MIN, "ovf")).is_err()
+    assert (try round_secs_to_hours(MAX_INT - 1799, "ovf")).is_err()
     assert (try round_secs_to_hours(MAX_INT, "ovf")).is_err()
 }

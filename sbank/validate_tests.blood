@@ -9,6 +9,29 @@ test "validate_identifier_rules" {
     assert (try validate_identifier("a\nb", "account")).is_err()
     assert (try validate_identifier("a=b", "account")).is_err()
     assert (try validate_identifier("a|b", "account")).is_err()
+    // Full Unicode White_Space rejection (Go unicode.IsSpace parity)
+    assert (try validate_identifier("a\rb", "account")).is_err()
+    assert (try validate_identifier("a\u{000b}b", "account")).is_err()
+    assert (try validate_identifier("a\u{000c}b", "account")).is_err()
+    assert (try validate_identifier("a\u{0085}b", "account")).is_err()
+    assert (try validate_identifier("a\u{00a0}b", "account")).is_err()
+    assert (try validate_identifier("a\u{1680}b", "account")).is_err()
+    assert (try validate_identifier("a\u{2000}b", "account")).is_err()
+    assert (try validate_identifier("a\u{2005}b", "account")).is_err()
+    assert (try validate_identifier("a\u{200a}b", "account")).is_err()
+    assert (try validate_identifier("a\u{2028}b", "account")).is_err()
+    assert (try validate_identifier("a\u{2029}b", "account")).is_err()
+    assert (try validate_identifier("a\u{202f}b", "account")).is_err()
+    assert (try validate_identifier("a\u{205f}b", "account")).is_err()
+    assert (try validate_identifier("proj\u{3000}a", "account")).is_err()
+    // Verify rejection is specifically for whitespace and non-whitespace Unicode is allowed
+    let ws_err = match try validate_identifier("proj\u{3000}a", "account") {
+        .Err(e) => e.msg,
+        .Ok(_) => "",
+    }
+    assert ws_err.contains("whitespace")
+    assert (try validate_identifier("proj\u{00e9}a", "account")).is_ok()
+    assert (try validate_identifier("proj\u{200b}a", "account")).is_ok()
 }
 
 test "validate_strict_identifier_and_list" {
@@ -91,17 +114,85 @@ test "validate_tres_and_policy_helpers" {
 }
 
 test "rounding_and_case_helpers" {
+    // IEEE round-half-to-even for mins_to_hrs
     assert mins_to_hrs(0) == 0
     assert mins_to_hrs(29) == 0
-    assert mins_to_hrs(30) == 1
+    assert mins_to_hrs(30) == 0
+    assert mins_to_hrs(31) == 1
     assert mins_to_hrs(90) == 2
-    assert mins_to_hrs(-30) == -1
+    assert mins_to_hrs(150) == 2
+    assert mins_to_hrs(210) == 4
+    assert mins_to_hrs(-29) == 0
+    assert mins_to_hrs(-30) == 0
+    assert mins_to_hrs(-31) == -1
     assert mins_to_hrs(-90) == -2
+    assert mins_to_hrs(-150) == -2
+    assert mins_to_hrs(-210) == -4
+
+    // Extreme i64 boundaries for mins_to_hrs (zero overflow/trap)
+    assert mins_to_hrs(MAX_INT) == 153722867280912930
+    assert mins_to_hrs(MAX_INT - 30) == 153722867280912930
+    assert mins_to_hrs(9223372036854775777) == 153722867280912930
+    assert mins_to_hrs(std.i64.MIN) == -153722867280912930
+    assert mins_to_hrs(std.i64.MIN + 30) == -153722867280912930
+
+    // IEEE round-half-to-even + exact integer parsing for round_float_str
+    assert round_float_str("0.5") == 0
+    assert round_float_str("1.5") == 2
+    assert round_float_str("2.5") == 2
     assert round_float_str("12.4") == 12
-    assert round_float_str("12.5") == 13
+    assert round_float_str("12.5") == 12
+    assert round_float_str("13.5") == 14
+    assert round_float_str("-0.5") == 0
+    assert round_float_str("-1.5") == -2
+    assert round_float_str("-2.5") == -2
+    assert round_float_str(" 12.5 ") == 12
+    assert round_float_str("9223372036854775777") == 9223372036854775777
+    assert round_float_str("9223372036854775807") == MAX_INT
+    assert round_float_str("-9223372036854775808") == std.i64.MIN
+    assert round_float_str("00042") == 42
+    assert round_float_str("99999999999999999999999") == MAX_INT
+    assert round_float_str("-99999999999999999999999") == std.i64.MIN
+    assert round_float_str("0.49999999999999994") == 0
+    assert round_float_str("-0.49999999999999994") == 0
+    assert round_float_str("9223372036854774784.0") == 9223372036854774784
+    assert round_float_str("9223372036854775807.5") == MAX_INT
+    assert round_float_str("-9223372036854775808.5") == std.i64.MIN
+    assert round_float_str("1e30") == MAX_INT
+    assert round_float_str("-1e30") == std.i64.MIN
+    assert round_float_str("NaN") == 0
+    assert round_float_str("Inf") == 0
+    assert round_float_str("-Inf") == 0
+    assert round_float_str("") == 0
+    assert round_float_str("+") == 0
+    assert round_float_str("-") == 0
     assert round_float_str("bad") == 0
-    assert secs_to_mins_rounded("90") == 2
+
+    // IEEE round-half-to-even + overflow safety for secs_to_mins_rounded
+    assert secs_to_mins_rounded("0") == 0
+    assert secs_to_mins_rounded("30") == 0
+    assert secs_to_mins_rounded("31") == 1
     assert secs_to_mins_rounded("89") == 1
+    assert secs_to_mins_rounded("90") == 2
+    assert secs_to_mins_rounded("150") == 2
+    assert secs_to_mins_rounded("-30") == 0
+    assert secs_to_mins_rounded("-90") == -2
+    assert secs_to_mins_rounded("-150") == -2
+    assert secs_to_mins_rounded("1800") == 30
+    assert mins_to_hrs(secs_to_mins_rounded("1800")) == 0
+    assert mins_to_hrs(secs_to_mins_rounded("5400")) == 2
+    assert mins_to_hrs(secs_to_mins_rounded("9000")) == 2
+    assert secs_to_mins_rounded("9223372036854775777") == 153722867280912930
+    assert secs_to_mins_rounded("9223372036854775807") == 153722867280912930
+    assert secs_to_mins_rounded("-9223372036854775808") == -153722867280912930
+    assert secs_to_mins_rounded("-9223372036854775778") == -153722867280912930
+    assert secs_to_mins_rounded("30.0") == 0
+    assert secs_to_mins_rounded("90.0") == 2
+    assert secs_to_mins_rounded("150.0") == 2
+    assert secs_to_mins_rounded("NaN") == 0
+    assert secs_to_mins_rounded("Inf") == 0
+    assert secs_to_mins_rounded("bad") == 0
+
     assert ascii_upper("AbC-1") == "ABC-1"
     assert ascii_lower("AbC-1") == "abc-1"
     assert eq_ignore_ascii_case("Project-A", "project-a")
