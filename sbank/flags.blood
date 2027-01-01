@@ -204,8 +204,7 @@ pub fn fs_parse(
                         .None => fail usage_err("invalid boolean value for --$name: $val"),
                     }
                 } else {
-                    let def_b = fs.defs[idx].def_bool
-                    fs.defs[idx].bool_val = !def_b
+                    fs.defs[idx].bool_val = true
                 }
                 i += 1
                 continue

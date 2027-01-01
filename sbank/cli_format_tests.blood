@@ -61,3 +61,117 @@ test "format_thousands_and_outputs" {
     assert ceil_positive_f64(2.1)? == 3
     assert ceil_positive_f64(2.0)? == 2
 }
+
+test "flagset_setdefault_long_and_short_semantics" {
+    let fs_bare = new_flag_set("sbank project useradd")
+    fs_add_bool(mut fs_bare, "setdefault", 's', true, "set default")
+    fs_parse(mut fs_bare, ["--setdefault"], false)?
+    assert fs_get_bool(fs_bare, "setdefault")
+
+    let fs_no = new_flag_set("sbank project useradd")
+    fs_add_bool(mut fs_no, "setdefault", 's', true, "set default")
+    fs_parse(mut fs_no, ["--nosetdefault"], false)?
+    assert !fs_get_bool(fs_no, "setdefault")
+
+    let fs_short = new_flag_set("sbank project useradd")
+    fs_add_bool(mut fs_short, "setdefault", 's', true, "set default")
+    fs_parse(mut fs_short, ["-s"], false)?
+    assert !fs_get_bool(fs_short, "setdefault")
+
+    let fs_eq_false = new_flag_set("sbank project useradd")
+    fs_add_bool(mut fs_eq_false, "setdefault", 's', true, "set default")
+    fs_parse(mut fs_eq_false, ["--setdefault=false"], false)?
+    assert !fs_get_bool(fs_eq_false, "setdefault")
+
+    let fs_eq_true = new_flag_set("sbank project useradd")
+    fs_add_bool(mut fs_eq_true, "setdefault", 's', true, "set default")
+    fs_parse(mut fs_eq_true, ["--nosetdefault", "--setdefault=true"], false)?
+    assert fs_get_bool(fs_eq_true, "setdefault")
+}
+
+test "cluster_cpuhrs_flag_parsing" {
+    let fs_def = new_cluster_cpuhrs_flags()
+    fs_parse(mut fs_def, [], false)?
+    assert fs_get_str(fs_def, "cluster") == ""
+    assert fs_get_str(fs_def, "partition") == ""
+    assert fs_get_str(fs_def, "interval") == "all"
+    assert fs_get_str(fs_def, "time") == "hours"
+    assert fs_get_str(fs_def, "format") == "text"
+    let def_ivs = resolve_cpuhrs_intervals(fs_get_str(fs_def, "interval"))?
+    assert def_ivs.len() == 4 && def_ivs[0] == "year" && def_ivs[3] == "day"
+    assert validate_cpuhrs_time_unit(fs_get_str(fs_def, "time"))? == "hours"
+
+    let fs_short = new_cluster_cpuhrs_flags()
+    fs_parse(mut fs_short, ["-c", "hpc", "-p", "debug", "-i", "week", "-t", "minutes", "-F", "json"], false)?
+    assert fs_get_str(fs_short, "cluster") == "hpc"
+    assert fs_get_str(fs_short, "partition") == "debug"
+    assert fs_get_str(fs_short, "interval") == "week"
+    assert fs_get_str(fs_short, "time") == "minutes"
+    assert fs_get_str(fs_short, "format") == "json"
+    let week_ivs = resolve_cpuhrs_intervals(fs_get_str(fs_short, "interval"))?
+    assert week_ivs.len() == 1 && week_ivs[0] == "week"
+    assert validate_cpuhrs_time_unit(fs_get_str(fs_short, "time"))? == "minutes"
+
+    let fs_long = new_cluster_cpuhrs_flags()
+    fs_parse(mut fs_long, ["--cluster=hpc", "--partition=gpu", "--interval=day", "--time=all", "--format=csv"], false)?
+    assert fs_get_str(fs_long, "cluster") == "hpc"
+    assert fs_get_str(fs_long, "partition") == "gpu"
+    assert fs_get_str(fs_long, "interval") == "day"
+    assert fs_get_str(fs_long, "time") == "all"
+    assert fs_get_str(fs_long, "format") == "csv"
+
+    assert (try resolve_cpuhrs_intervals("decade")).is_err()
+    assert (try validate_cpuhrs_time_unit("days")).is_err()
+}
+
+test "account_limits_preserves_numeric_on_trailing_empty_rows" {
+    let cpu_out = "project-a||6000|\nproject-a|||\nproject-b|||\nproject-b||1200|\nproject-c|||\nproject-a|alice||\nproject-a||N|\n"
+    let cpu_map = parse_account_limits(cpu_out, "cpu")
+    assert (cpu_map.lookup("PROJECT-A") ?? "") == "6000"
+    assert (cpu_map.lookup("PROJECT-B") ?? "") == "1200"
+    assert cpu_map.contains("PROJECT-C")
+    assert (cpu_map.lookup("PROJECT-C") ?? "missing") == ""
+
+    let gpu_out = "project-a||cpu=6000,gres/gpu=1200|\nproject-a|||\nproject-b|||\nproject-b||gres/gpu=600|\n"
+    let gpu_map = parse_account_limits(gpu_out, "gres/gpu")
+    assert (gpu_map.lookup("PROJECT-A") ?? "") == "cpu=6000,gres/gpu=1200"
+    assert (gpu_map.lookup("PROJECT-B") ?? "") == "gres/gpu=600"
+}
+
+test "estimate_script_cpu_ignores_node_range_when_tasks_set" {
+    provide { std.sys.Host, Posix, CommandRunner.Os(false), Slurm.Exec } {
+        let d_both = SbatchDirectives {
+            walltime: "02:00:00",
+            tasks: "8",
+            cpus: "",
+            nodes: "1-2",
+            account: "project-a",
+            partition: "",
+            gpus: 0,
+            gpus_scope: "",
+        }
+        let est = estimate_parsed_script(d_both, "localcluster", "cpu")?
+        assert est.hours == 16
+
+        let d_range_only = SbatchDirectives {
+            walltime: "02:00:00",
+            tasks: "",
+            cpus: "",
+            nodes: "1-2",
+            account: "project-a",
+            partition: "",
+            gpus: 0,
+            gpus_scope: "",
+        }
+        assert (try estimate_parsed_script(d_range_only, "localcluster", "cpu")).is_err()
+    }
+}
+
+test "parse_batch_exit_code_semantics" {
+    assert parse_batch_exit_code("exit status 7") == .Some(7)
+    assert parse_batch_exit_code("exit status 1") == .Some(1)
+    assert parse_batch_exit_code("exit status 255") == .Some(255)
+    assert parse_batch_exit_code("signal 9") == .Some(137)
+    assert parse_batch_exit_code("executable file not found in PATH: sbatch") == .None
+    assert parse_batch_exit_code("exit status 0") == .None
+}

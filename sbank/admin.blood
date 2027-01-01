@@ -441,7 +441,36 @@ pub fn user_account(cluster: str, username_in: str, verbose: bool) -> UserAccoun
     UserAccountResult { user: move username, cluster: cluster.clone(), default_account: move acct, raw_text: "" }
 }
 
-pub fn submit_job(script_path: str) needs { std.sys.Fs, Slurm, HostInfo, std.sys.Clock, DebugLog, Output } fails { BankError } {
+fn parse_batch_exit_code(err_msg: str) -> Option<u8> {
+    if err_msg.starts_with("exit status ") {
+        let rest = err_msg[12..err_msg.len()].trim()
+        let code = std.num.parse_u64(rest) catch {
+            std.Malformed { .. } => return .None
+            std.Overflow { .. } => return .None
+        }
+        if code == 0 {
+            return .None
+        }
+        let low = code % 256
+        if low == 0 {
+            return .Some(1)
+        }
+        return .Some(low.to_u8())
+    }
+    if err_msg.starts_with("signal ") {
+        let rest = err_msg[7..err_msg.len()].trim()
+        let sig = std.num.parse_u64(rest) catch {
+            std.Malformed { .. } => return .None
+            std.Overflow { .. } => return .None
+        }
+        if sig >= 1 && sig <= 127 {
+            return .Some((128 + sig).to_u8())
+        }
+    }
+    .None
+}
+
+pub fn submit_job(script_path: str) -> u8 needs { std.sys.Fs, Slurm, HostInfo, std.sys.Clock, DebugLog, Output } fails { BankError } {
     if script_path.is_empty() {
         fail bank_err("must specify job script name")
     }
@@ -499,9 +528,13 @@ pub fn submit_job(script_path: str) needs { std.sys.Fs, Slurm, HostInfo, std.sys
     if !bout.stderr.is_empty() {
         Output.write_err(bout.stderr)
     }
-    if !bout.ok {
-        fail bank_err(bout.err_msg)
+    if bout.ok {
+        return 0
     }
+    if parse_batch_exit_code(bout.err_msg) is .Some(code) {
+        return code
+    }
+    fail bank_err(bout.err_msg)
 }
 
 pub fn refund_job(

@@ -609,10 +609,37 @@ fn print_cluster_usage() needs { Output } {
    or: sbank cluster cpupernode [-m] [-c CLUSTER]
    or: sbank cluster create -c CLUSTER
    or: sbank cluster delete -c CLUSTER
-   or: sbank cluster cpuhrs [-c CLUSTER] [-F FORMAT]
+   or: sbank cluster cpuhrs [-c CLUSTER] [-p PARTITION] [-i INTERVAL] [-t TIME] [-F FORMAT]
    or: sbank cluster weights [-c CLUSTER] [-p PARTITION] [-F FORMAT]
 
 ")
+}
+
+fn new_cluster_cpuhrs_flags() -> FlagSet {
+    let fs = new_flag_set("sbank cluster cpuhrs")
+    add_cluster_flag(mut fs, "")
+    fs_add_str(mut fs, "partition", 'p', "", "specify a partition")
+    fs_add_str(mut fs, "interval", 'i', "all", "time interval: year, month, week, day, or all")
+    fs_add_str(mut fs, "time", 't', "hours", "display unit: hours, minutes, seconds, or all")
+    add_format_flag(mut fs)
+    fs
+}
+
+fn resolve_cpuhrs_intervals(interval: str) -> Vec<str> fails { BankError } {
+    if interval == "all" {
+        return ["year", "month", "week", "day"]
+    }
+    if interval == "year" || interval == "month" || interval == "week" || interval == "day" {
+        return [interval.clone()]
+    }
+    fail bank_err("invalid interval: $interval (expected year, month, week, day, or all)")
+}
+
+fn validate_cpuhrs_time_unit(unit: str) -> str fails { BankError } {
+    if unit == "hours" || unit == "minutes" || unit == "seconds" || unit == "all" {
+        return unit.clone()
+    }
+    fail bank_err("invalid time unit: $unit (expected hours, minutes, seconds, or all)")
 }
 
 fn run_cluster(args: [str]) -> u8 needs { Slurm, Output } {
@@ -673,12 +700,23 @@ fn run_cluster(args: [str]) -> u8 needs { Slurm, Output } {
         return 0
     }
     if action == "cpuhrs" {
-        let fs = new_flag_set("sbank cluster cpuhrs")
-        add_cluster_flag(mut fs, "")
-        add_format_flag(mut fs)
+        let fs = new_cluster_cpuhrs_flags()
         let prc = parse_cmd_flags(mut fs, rest.view_of(), false)
         if prc == 2 { return 0 }
         if prc != 0 { return 1 }
+        let partition = fs_get_str(fs, "partition")
+        if !partition.is_empty() {
+            validate_identifier(partition, "partition") catch { e => return die_err(e.msg) }
+        }
+        let intervals = resolve_cpuhrs_intervals(fs_get_str(fs, "interval")) catch {
+            e => return die_usage(fs, e.msg)
+        }
+        let display_period = validate_cpuhrs_time_unit(fs_get_str(fs, "time")) catch {
+            e => return die_usage(fs, e.msg)
+        }
+        let fmt = validate_output_format(fs_get_str(fs, "format")) catch {
+            e => return die_err(e.msg)
+        }
         let c = fs_get_str(fs, "cluster")
         if c.is_empty() {
             c = cluster_local() catch {
@@ -688,18 +726,14 @@ fn run_cluster(args: [str]) -> u8 needs { Slurm, Output } {
                 return die_err("no cluster specified, and unable to determine local cluster")
             }
         }
-        let fmt = validate_output_format(fs_get_str(fs, "format")) catch {
-            e => return die_err(e.msg)
-        }
         let all_rows: Vec<ClusterCapacityRow> = []
-        let intervals: Vec<str> = ["year", "month", "week", "day"]
         for iv in intervals {
-            let rows = cluster_capacity(c, "", iv) catch { e => return die_err(e.msg) }
+            let rows = cluster_capacity(c, partition, iv) catch { e => return die_err(e.msg) }
             for r in rows {
                 all_rows.push(r.clone())
             }
         }
-        let txt = format_cluster_capacity(all_rows.view_of(), "hours", fmt) catch { e => return die_err(e.msg) }
+        let txt = format_cluster_capacity(all_rows.view_of(), display_period, fmt) catch { e => return die_err(e.msg) }
         Output.write_out(txt)
         return 0
     }
@@ -1142,10 +1176,10 @@ fn run_submit(args: [str]) -> u8 needs { std.sys.Fs, Slurm, HostInfo, std.sys.Cl
     let prc = parse_cmd_flags(mut fs, rest.view_of(), false)
     if prc == 2 { return 0 }
     if prc != 0 { return 1 }
-    submit_job(fs_get_str(fs, "scriptname")) catch {
+    let rc = submit_job(fs_get_str(fs, "scriptname")) catch {
         e => return die_err(e.msg)
     }
-    0
+    rc
 }
 
 // --- refund ---

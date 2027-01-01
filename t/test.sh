@@ -17,7 +17,6 @@ sbank()
 
 WVSTART "init"
 
-WVPASS which perl
 WVPASS which scontrol
 WVPASS which sacctmgr
 WVPASS which sreport

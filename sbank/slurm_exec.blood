@@ -236,6 +236,29 @@ fn sacct_cluster_args(cluster: str) -> Vec<str> {
     args
 }
 
+fn parse_account_limits(stdout: str, tres: str) -> Map<str, str> {
+    let limits: Map<str, str> = Map.new()
+    let lines = stdout.lines()
+    for raw_line in lines {
+        let line = trim_cr(raw_line)
+        if line.is_empty() {
+            continue
+        }
+        let parts = line.split("|")
+        if parts.len() < 3 || parts[0].is_empty() || !parts[1].is_empty() {
+            continue
+        }
+        let acct = ascii_upper(parts[0])
+        let val = parts[2].trim()
+        if !val.is_empty() && (tres != "cpu" || is_decimal_number(val)) {
+            limits.insert(move acct, parts[2].clone())
+        } else if !limits.contains(acct) {
+            limits.insert(move acct, parts[2].clone())
+        }
+    }
+    limits
+}
+
 fn sacctmgr_bin() -> str needs { std.sys.Env } { env_or("SACCTMGR_BIN", "sacctmgr") }
 fn sshare_bin() -> str needs { std.sys.Env } { env_or("SSHARE_BIN", "sshare") }
 fn scontrol_bin() -> str needs { std.sys.Env } { env_or("SCONTROL_BIN", "scontrol") }
@@ -562,20 +585,7 @@ pub layer Slurm.Exec: Slurm needs { CommandRunner, std.sys.Env } {
         if !res.ok {
             fail wrap_stderr_err("Unable to run sacctmgr", res.stderr, res.err_msg)
         }
-        let limits: Map<str, str> = Map.new()
-        let lines = res.stdout.lines()
-        for raw_line in lines {
-            let line = trim_cr(raw_line)
-            if line.is_empty() {
-                continue
-            }
-            let parts = line.split("|")
-            if parts.len() < 3 || parts[0].is_empty() || !parts[1].is_empty() {
-                continue
-            }
-            limits.insert(ascii_upper(parts[0]), parts[2].clone())
-        }
-        limits
+        parse_account_limits(res.stdout, tres)
     }
 
     fn account_users(cluster: str, account: str, user: str) -> Vec<AccountUser> fails { BankError } {
@@ -1227,11 +1237,16 @@ pub layer Slurm.Exec: Slurm needs { CommandRunner, std.sys.Env } {
 
     fn submit_batch(script_path: str) -> BatchOutput {
         let res = CommandRunner.run(sbatch_bin(), [script_path.clone()])
+        let emsg = if !res.ok && res.exit_code > 0 && res.err_msg.is_empty() {
+            "exit status ${res.exit_code}"
+        } else {
+            res.err_msg
+        }
         BatchOutput {
             stdout: res.stdout,
             stderr: res.stderr,
             ok: res.ok,
-            err_msg: res.err_msg,
+            err_msg: move emsg,
         }
     }
 }

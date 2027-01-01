@@ -78,8 +78,7 @@ fn estimate_script_cpu(d: SbatchDirectives, cluster: str, wall_hours: i64) -> Es
             std.Malformed { .. } => fail bank_err("failed to estimate cpu hours")
             std.Overflow { .. } => fail bank_err("failed to estimate cpu hours")
         }
-    }
-    if !d.nodes.is_empty() {
+    } else if !d.nodes.is_empty() {
         nodes = std.num.parse_i64(d.nodes) catch {
             std.Malformed { .. } => fail bank_err("failed to estimate cpu hours")
             std.Overflow { .. } => fail bank_err("failed to estimate cpu hours")
@@ -90,9 +89,6 @@ fn estimate_script_cpu(d: SbatchDirectives, cluster: str, wall_hours: i64) -> Es
             std.Malformed { .. } => fail bank_err("failed to estimate cpu hours")
             std.Overflow { .. } => fail bank_err("failed to estimate cpu hours")
         }
-    }
-    if !d.tasks.is_empty() {
-        nodes = 0
     }
     estimate_cpu_hours(EstimateRequest {
         cluster: cluster.clone(),
