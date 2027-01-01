@@ -1,0 +1,108 @@
+test "validate_identifier_rules" {
+    assert (try validate_identifier("project-a", "account")).is_ok()
+    assert (try validate_identifier("org_1.team@host", "account")).is_ok()
+    assert (try validate_identifier("", "account")).is_err()
+    assert (try validate_identifier("-evil", "account")).is_err()
+    assert (try validate_identifier("a,b", "account")).is_err()
+    assert (try validate_identifier("a b", "account")).is_err()
+    assert (try validate_identifier("a\tb", "account")).is_err()
+    assert (try validate_identifier("a\nb", "account")).is_err()
+    assert (try validate_identifier("a=b", "account")).is_err()
+    assert (try validate_identifier("a|b", "account")).is_err()
+}
+
+test "validate_strict_identifier_and_list" {
+    assert (try validate_strict_identifier("cluster-1", "cluster")).is_ok()
+    assert (try validate_strict_identifier("_acct.01@x", "account")).is_ok()
+    assert (try validate_strict_identifier("", "account")).is_err()
+    assert (try validate_strict_identifier("-bad", "account")).is_err()
+    assert (try validate_strict_identifier("a b", "account")).is_err()
+    assert (try validate_strict_identifier("a/b", "account")).is_err()
+
+    assert (try validate_slurm_list("acct1,acct2,acct-3", "account list")).is_ok()
+    assert (try validate_slurm_list("", "account list")).is_err()
+    assert (try validate_slurm_list("acct1,,acct2", "account list")).is_err()
+    assert (try validate_slurm_list("acct1,-bad", "account list")).is_err()
+}
+
+test "parse_uint_and_leading_zeros" {
+    assert parse_uint("0", "limit")? == 0
+    assert parse_uint("000", "limit")? == 0
+    assert parse_uint("08", "limit")? == 8
+    assert parse_uint("9223372036854775807", "limit")? == MAX_INT
+    assert (try parse_uint("", "limit")).is_err()
+    assert (try parse_uint("-1", "limit")).is_err()
+    assert (try parse_uint("12a", "limit")).is_err()
+    assert (try parse_uint("9223372036854775808", "limit")).is_err()
+}
+
+test "parse_hours_boundaries" {
+    let (h1, m1) = parse_hours("1")?
+    assert h1 == 1 && m1 == 60
+    let (hm, mm) = parse_hours("$MAX_HOURS")?
+    assert hm == MAX_HOURS && mm == MAX_HOURS * 60
+    assert (try parse_hours("0")).is_err()
+    assert (try parse_hours("08")).is_err()
+    assert (try parse_hours("01")).is_err()
+    assert (try parse_hours("")).is_err()
+    assert (try parse_hours("-5")).is_err()
+    assert (try parse_hours("abc")).is_err()
+    assert (try parse_hours("${MAX_HOURS + 1}")).is_err()
+}
+
+test "safe_arithmetic_checks" {
+    assert safe_add(10, 20)? == 30
+    assert safe_add(MAX_INT, 0)? == MAX_INT
+    assert (try safe_add(MAX_INT, 1)).is_err()
+    assert (try safe_add(-1, 5)).is_err()
+
+    assert safe_mul(6, 7)? == 42
+    assert safe_mul(0, MAX_INT)? == 0
+    assert (try safe_mul(MAX_INT, 2)).is_err()
+    assert (try safe_mul(-2, 3)).is_err()
+}
+
+test "validate_tres_and_policy_helpers" {
+    assert (try validate_tres("cpu")).is_ok()
+    assert (try validate_tres("billing")).is_ok()
+    assert (try validate_tres("node")).is_ok()
+    assert (try validate_tres("gres/gpu")).is_ok()
+    assert (try validate_tres("gres/gpu:a100")).is_ok()
+    assert (try validate_tres("license/matlab")).is_ok()
+    assert (try validate_tres("mem")).is_err()
+    assert (try validate_tres("gres/gpu:")).is_err()
+    assert (try validate_tres("license/")).is_err()
+
+    assert (try validate_tres_spec("cpu=64,gres/gpu=4", "GrpTRES")).is_ok()
+    assert (try validate_tres_spec("", "GrpTRES")).is_err()
+    assert (try validate_tres_spec("cpu=64;rm", "GrpTRES")).is_err()
+
+    assert (try validate_free_text("Physics lab", "description")).is_ok()
+    assert (try validate_free_text("bad\nline", "description")).is_err()
+    assert (try validate_limit_int("-1", "MaxJobs")).is_ok()
+    assert (try validate_limit_int("10", "MaxJobs")).is_ok()
+    assert (try validate_limit_int("-2", "MaxJobs")).is_err()
+    assert (try validate_admin_level("None")).is_ok()
+    assert (try validate_admin_level("Administrator")).is_ok()
+    assert (try validate_admin_level("root")).is_err()
+    assert (try validate_fairshare("parent")).is_ok()
+    assert (try validate_fairshare("100")).is_ok()
+    assert (try validate_fairshare("-1")).is_err()
+}
+
+test "rounding_and_case_helpers" {
+    assert mins_to_hrs(0) == 0
+    assert mins_to_hrs(29) == 0
+    assert mins_to_hrs(30) == 1
+    assert mins_to_hrs(90) == 2
+    assert mins_to_hrs(-30) == -1
+    assert mins_to_hrs(-90) == -2
+    assert round_float_str("12.4") == 12
+    assert round_float_str("12.5") == 13
+    assert round_float_str("bad") == 0
+    assert secs_to_mins_rounded("90") == 2
+    assert secs_to_mins_rounded("89") == 1
+    assert ascii_upper("AbC-1") == "ABC-1"
+    assert ascii_lower("AbC-1") == "abc-1"
+    assert eq_ignore_ascii_case("Project-A", "project-a")
+}

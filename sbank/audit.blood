@@ -1,0 +1,436 @@
+pub struct AuditEntry {
+    pub ts: str,
+    pub op: str,
+    pub actor: str,
+    pub host: str,
+    pub cluster: str,
+    pub account: str,
+    pub tres: str,
+    pub delta_hours: i64,
+    pub before_mins: i64,
+    pub after_mins: i64,
+    pub job_id: i64,
+    pub reason: str,
+    pub forced: bool,
+}
+
+pub fn make_audit_entry(
+    op: str,
+    cluster: str,
+    account: str,
+    tres: str,
+    delta_hours: i64,
+    before_mins: i64,
+    after_mins: i64,
+    job_id: i64,
+    reason: str,
+    forced: bool,
+) -> AuditEntry {
+    AuditEntry {
+        ts: "",
+        op: op.clone(),
+        actor: "",
+        host: "",
+        cluster: cluster.clone(),
+        account: account.clone(),
+        tres: tres.clone(),
+        delta_hours: delta_hours,
+        before_mins: before_mins,
+        after_mins: after_mins,
+        job_id: job_id,
+        reason: reason.clone(),
+        forced: forced,
+    }
+}
+
+pub struct AuditFilter {
+    pub cluster: str,
+    pub account: str,
+    pub tres: str,
+    pub op: str,
+    pub start_date: str,
+    pub end_date: str,
+    pub limit: i64,
+}
+
+pub struct AuditQueryResult {
+    pub entries: Vec<AuditEntry>,
+    pub skipped_lines: i64,
+}
+
+pub fn format_timestamp_rfc3339(t: std.time.Timestamp) -> str {
+    std.time.format_rfc3339(t)
+}
+
+pub fn enrich_audit_entry(entry: AuditEntry) -> AuditEntry needs { std.sys.Clock, HostInfo } {
+    let ts = if entry.ts.is_empty() {
+        format_timestamp_rfc3339(std.sys.Clock.wall())
+    } else {
+        entry.ts.clone()
+    }
+    let actor = if entry.actor.is_empty() {
+        HostInfo.actor()
+    } else {
+        entry.actor.clone()
+    }
+    let host = if entry.host.is_empty() {
+        HostInfo.hostname()
+    } else {
+        entry.host.clone()
+    }
+    AuditEntry {
+        ts: move ts,
+        op: entry.op.clone(),
+        actor: move actor,
+        host: move host,
+        cluster: entry.cluster.clone(),
+        account: entry.account.clone(),
+        tres: entry.tres.clone(),
+        delta_hours: entry.delta_hours,
+        before_mins: entry.before_mins,
+        after_mins: entry.after_mins,
+        job_id: entry.job_id,
+        reason: entry.reason.clone(),
+        forced: entry.forced,
+    }
+}
+
+pub fn encode_audit_entry_compact(e: AuditEntry) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"ts\":")
+    std.json.push_str(mut out, e.ts)
+    out.push_str(",\"op\":")
+    std.json.push_str(mut out, e.op)
+    out.push_str(",\"actor\":")
+    std.json.push_str(mut out, e.actor)
+    out.push_str(",\"host\":")
+    std.json.push_str(mut out, e.host)
+    out.push_str(",\"cluster\":")
+    std.json.push_str(mut out, e.cluster)
+    out.push_str(",\"account\":")
+    std.json.push_str(mut out, e.account)
+    out.push_str(",\"tres\":")
+    std.json.push_str(mut out, e.tres)
+    out.push_str(",\"delta_hours\":")
+    out.push_i64(e.delta_hours)
+    out.push_str(",\"before_mins\":")
+    out.push_i64(e.before_mins)
+    out.push_str(",\"after_mins\":")
+    out.push_i64(e.after_mins)
+    if e.job_id != 0 {
+        out.push_str(",\"job_id\":")
+        out.push_i64(e.job_id)
+    }
+    if !e.reason.is_empty() {
+        out.push_str(",\"reason\":")
+        std.json.push_str(mut out, e.reason)
+    }
+    if e.forced {
+        out.push_str(",\"forced\":true")
+    }
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+pub fn decode_audit_entry(line: str) -> AuditEntry fails { BankError } {
+    let raw_bytes = std.bytes.of_str(line)
+    let c = std.json.Cursor.new(raw_bytes)
+    let k = c.kind() catch {
+        std.json.Bad { .. } => fail bank_err("invalid JSON object")
+    }
+    if !(k is .Object) {
+        fail bank_err("expected JSON object")
+    }
+    let ts = ""
+    let op = ""
+    let actor = ""
+    let host = ""
+    let cluster = ""
+    let account = ""
+    let tres = ""
+    let delta_hours: i64 = 0
+    let before_mins: i64 = 0
+    let after_mins: i64 = 0
+    let job_id: i64 = 0
+    let reason = ""
+    let forced = false
+
+    loop () {
+        let next_f = c.next_field() catch {
+            std.json.Bad { .. } => fail bank_err("malformed JSON field")
+        }
+        let .Some(f) = next_f else { break }
+        let key = std.text.from_utf8_slice(f.key_raw) catch {
+            std.Malformed { .. } => fail bank_err("invalid UTF-8 JSON key")
+        }
+        if key == "ts" {
+            ts = f.value.as_str() catch { std.json.Bad { .. } => fail bank_err("invalid ts field") }
+        } else if key == "op" {
+            op = f.value.as_str() catch { std.json.Bad { .. } => fail bank_err("invalid op field") }
+        } else if key == "actor" {
+            actor = f.value.as_str() catch { std.json.Bad { .. } => fail bank_err("invalid actor field") }
+        } else if key == "host" {
+            host = f.value.as_str() catch { std.json.Bad { .. } => fail bank_err("invalid host field") }
+        } else if key == "cluster" {
+            cluster = f.value.as_str() catch { std.json.Bad { .. } => fail bank_err("invalid cluster field") }
+        } else if key == "account" {
+            account = f.value.as_str() catch { std.json.Bad { .. } => fail bank_err("invalid account field") }
+        } else if key == "tres" {
+            tres = f.value.as_str() catch { std.json.Bad { .. } => fail bank_err("invalid tres field") }
+        } else if key == "delta_hours" {
+            delta_hours = f.value.as_i64() catch { std.json.Bad { .. } => fail bank_err("invalid delta_hours field") }
+        } else if key == "before_mins" {
+            before_mins = f.value.as_i64() catch { std.json.Bad { .. } => fail bank_err("invalid before_mins field") }
+        } else if key == "after_mins" {
+            after_mins = f.value.as_i64() catch { std.json.Bad { .. } => fail bank_err("invalid after_mins field") }
+        } else if key == "job_id" {
+            job_id = f.value.as_i64() catch { std.json.Bad { .. } => fail bank_err("invalid job_id field") }
+        } else if key == "reason" {
+            reason = f.value.as_str() catch { std.json.Bad { .. } => fail bank_err("invalid reason field") }
+        } else if key == "forced" {
+            forced = f.value.as_bool() catch { std.json.Bad { .. } => fail bank_err("invalid forced field") }
+        }
+    }
+    AuditEntry {
+        ts: move ts,
+        op: move op,
+        actor: move actor,
+        host: move host,
+        cluster: move cluster,
+        account: move account,
+        tres: move tres,
+        delta_hours: delta_hours,
+        before_mins: before_mins,
+        after_mins: after_mins,
+        job_id: job_id,
+        reason: move reason,
+        forced: forced,
+    }
+}
+
+pub fn matches_refund(e: AuditEntry, cluster: str, job_id: i64, tres: str) -> bool {
+    e.op == "refund" && e.job_id == job_id && eq_ignore_ascii_case(e.cluster, cluster) && e.tres == tres
+}
+
+fn parse_audit_bound(s: str, end_of_day: bool) -> Option<std.time.Timestamp> fails { BankError } {
+    if s.is_empty() {
+        return .None
+    }
+    if s.contains("T") {
+        let t = std.time.parse_rfc3339(s) catch {
+            std.Malformed { .. } => fail bank_err("invalid date '$s': expected yyyy-mm-dd or RFC3339")
+        }
+        return .Some(t)
+    }
+    if is_yyyymmdd(s) {
+        let full = if end_of_day { "${s}T23:59:59.999999999Z" } else { "${s}T00:00:00Z" }
+        let t = std.time.parse_rfc3339(full) catch {
+            std.Malformed { .. } => fail bank_err("invalid date '$s': expected yyyy-mm-dd or RFC3339")
+        }
+        return .Some(t)
+    }
+    fail bank_err("invalid date '$s': expected yyyy-mm-dd or RFC3339")
+}
+
+/// Returns (matched, bad_timestamp).
+pub fn matches_audit_filter(
+    e: AuditEntry,
+    filter: AuditFilter,
+    start_t: Option<std.time.Timestamp>,
+    end_t: Option<std.time.Timestamp>,
+) -> (bool, bool) {
+    if !filter.cluster.is_empty() && !eq_ignore_ascii_case(e.cluster, filter.cluster) {
+        return (false, false)
+    }
+    if !filter.account.is_empty() && !eq_ignore_ascii_case(e.account, filter.account) {
+        return (false, false)
+    }
+    if !filter.tres.is_empty() && !eq_ignore_ascii_case(e.tres, filter.tres) {
+        return (false, false)
+    }
+    if !filter.op.is_empty() && !eq_ignore_ascii_case(e.op, filter.op) {
+        return (false, false)
+    }
+    if start_t.is_some() || end_t.is_some() {
+        let ts = std.time.parse_rfc3339(e.ts) catch {
+            std.Malformed { .. } => return (false, true)
+        }
+        if start_t is .Some(st) {
+            if ts.ns < st.ns {
+                return (false, false)
+            }
+        }
+        if end_t is .Some(et) {
+            if ts.ns > et.ns {
+                return (false, false)
+            }
+        }
+    }
+    (true, false)
+}
+
+pub fn finalize_audit_entries(move entries: Vec<AuditEntry>, limit: i64) -> Vec<AuditEntry> {
+    if limit > 0 && entries.len().to_i64() > limit {
+        let start = entries.len() - limit.to_u64()
+        let out: Vec<AuditEntry> = []
+        for i in start..entries.len() {
+            out.push(entries[i].clone())
+        }
+        return out
+    }
+    entries
+}
+
+pub fn scan_audit_text_for_refund(content: str, cluster: str, job_id: i64, tres: str) -> str fails { BankError } {
+    let lines = content.lines()
+    let line_num: i64 = 0
+    for raw_line in lines {
+        line_num += 1
+        let line = trim_cr(raw_line).trim()
+        if line.is_empty() {
+            continue
+        }
+        let e = decode_audit_entry(line) catch {
+            err => fail bank_err("malformed audit log entry at line $line_num: ${err.msg}")
+        }
+        if matches_refund(e, cluster, job_id, tres) {
+            if !e.ts.is_empty() {
+                return e.ts
+            }
+            return "earlier"
+        }
+    }
+    ""
+}
+
+pub fn query_audit_text(content: str, filter: AuditFilter) -> AuditQueryResult fails { BankError } {
+    let start_t = parse_audit_bound(filter.start_date, false)?
+    let end_t = parse_audit_bound(filter.end_date, true)?
+    if filter.limit < 0 {
+        fail bank_err("limit must be non-negative")
+    }
+    let entries: Vec<AuditEntry> = []
+    let skipped: i64 = 0
+    let lines = content.lines()
+    for raw_line in lines {
+        let line = trim_cr(raw_line).trim()
+        if line.is_empty() {
+            continue
+        }
+        let e = decode_audit_entry(line) catch {
+            BankError { .. } => {
+                skipped += 1
+                continue
+            }
+        }
+        let (ok, bad_ts) = matches_audit_filter(e, filter, start_t, end_t)
+        if bad_ts {
+            skipped += 1
+            continue
+        }
+        if ok {
+            entries.push(move e)
+        }
+    }
+    AuditQueryResult {
+        entries: finalize_audit_entries(move entries, filter.limit),
+        skipped_lines: skipped,
+    }
+}
+
+pub service AuditLedger {
+    fn verify_writable() fails { BankError }
+    fn record(entry: AuditEntry) fails { BankError }
+    fn find_refund(cluster: str, job_id: i64, tres: str) -> str fails { BankError }
+    fn query(filter: AuditFilter) -> AuditQueryResult fails { BankError }
+}
+
+fn audit_log_path() -> str needs { std.sys.Env } {
+    (std.sys.Env.var("SLURMBANK_AUDIT_LOG") ?? "").trim().clone()
+}
+
+pub layer AuditLedger.File: AuditLedger needs { Posix, std.sys.Fs, std.sys.Env, std.sys.Clock, HostInfo } {
+    fn verify_writable() fails { BankError } {
+        let path = audit_log_path()
+        if path.is_empty() {
+            return
+        }
+        let dir = std.path.parent(path) catch {
+            NotFound { .. } => "."
+        }
+        if !dir.is_empty() {
+            std.sys.Fs.make_dir_all(dir) catch {
+                e => fail bank_err("cannot create audit log directory $dir: ${e.path}")
+            }
+        }
+        if !posix_audit_verify_writable(path) {
+            fail bank_err("audit log $path is not writable")
+        }
+    }
+
+    fn record(entry: AuditEntry) fails { BankError } {
+        let path = audit_log_path()
+        if path.is_empty() {
+            return
+        }
+        let enriched = enrich_audit_entry(entry)
+        let line = "${encode_audit_entry_compact(enriched)}\n"
+        let dir = std.path.parent(path) catch {
+            NotFound { .. } => "."
+        }
+        if !dir.is_empty() {
+            std.sys.Fs.make_dir_all(dir) catch {
+                e => fail bank_err("cannot create audit log directory $dir: ${e.path}")
+            }
+        }
+        let rc = posix_audit_append_locked(path, std.bytes.of_str(line))
+        if rc == -1 {
+            fail bank_err("unable to open audit log $path")
+        }
+        if rc == -2 {
+            fail bank_err("unable to lock audit log $path")
+        }
+        if rc != 0 {
+            fail bank_err("unable to write audit log $path")
+        }
+    }
+
+    fn find_refund(cluster: str, job_id: i64, tres: str) -> str fails { BankError } {
+        let path = audit_log_path()
+        if path.is_empty() {
+            return ""
+        }
+        let content = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .NotFound {
+                    return ""
+                }
+                fail bank_err("unable to read audit log $path")
+            }
+            std.Malformed { .. } => fail bank_err("malformed audit log entry at line 1: invalid UTF-8")
+        }
+        scan_audit_text_for_refund(content, cluster, job_id, tres)?
+    }
+
+    fn query(filter: AuditFilter) -> AuditQueryResult fails { BankError } {
+        let path = audit_log_path()
+        if path.is_empty() {
+            fail bank_err("SLURMBANK_AUDIT_LOG is not set")
+        }
+        let _ = parse_audit_bound(filter.start_date, false)?
+        let _ = parse_audit_bound(filter.end_date, true)?
+        if filter.limit < 0 {
+            fail bank_err("limit must be non-negative")
+        }
+        let content = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .NotFound {
+                    return AuditQueryResult { entries: [], skipped_lines: 0 }
+                }
+                fail bank_err("unable to read audit log $path")
+            }
+            std.Malformed { .. } => fail bank_err("unable to read audit log $path: invalid UTF-8")
+        }
+        query_audit_text(content, filter)?
+    }
+}

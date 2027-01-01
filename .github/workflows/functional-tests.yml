@@ -21,7 +21,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-22.04, ubuntu-24.04]
-        suite: [functional, functional-gpu]
+        suite: [functional, functional-gpu, account-mgmt]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -32,8 +32,12 @@ jobs:
         run: |
           set -o pipefail
           make build
-          go test -race ./...
-          make -C t "$SUITE" 2>&1 | tee test-results.log
+          blood test
+          if [ "$SUITE" = "account-mgmt" ]; then
+            bash t/test-account-mgmt.sh 2>&1 | tee test-results.log
+          else
+            make -C t "$SUITE" 2>&1 | tee test-results.log
+          fi
       - name: Save test output
         if: ${{ always() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

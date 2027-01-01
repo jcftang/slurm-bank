@@ -6,8 +6,7 @@ MANS=sbank sbank-deposit sbank-deduct sbank-balance sbank-project sbank-user	\
 	sbank-refund
 VERSION=$(shell cat VERSION)
 SBANK_VERSION=$(patsubst slurm-bank-%,%,$(VERSION))
-GO?=go
-CGO_ENABLED?=0
+BLOOD?=blood
 BIN=bin/sbank
 
 # If ikiwiki is available, build static html docs suitable for being
@@ -26,11 +25,9 @@ build: $(BIN)
 		./mdwn2man $$man 1 doc/$$man.mdwn > $$man.1; \
 	done
 
-$(BIN): go.mod $(shell find cmd internal -name '*.go')
+$(BIN): package.blood c/posix_helpers.c $(wildcard sbank/*.blood)
 	mkdir -p bin
-	CGO_ENABLED=$(CGO_ENABLED) $(GO) build -trimpath \
-		-ldflags "-s -w -X github.com/jcftang/slurm-bank/internal/cli.Version=$(SBANK_VERSION)" \
-		-o $(BIN) ./cmd/sbank
+	$(BLOOD) build -o $(BIN)
 
 html: docs
 
@@ -61,13 +58,16 @@ install-docs: docs
         fi
 
 runtests:
-	$(GO) test -race ./...
+	$(BLOOD) test
 	$(MAKE) -C t runtests
 
 test: build
 	./wvtestrun $(MAKE) runtests	
 
-check: test
+check:
+	$(BLOOD) check
+	$(BLOOD) lint
+	$(MAKE) test
 
 clean:
 	for man in $(MANS); do \
@@ -81,9 +81,8 @@ rpm-cross:
 	done
 	mkdir -p dist
 	set -e; for arch in amd64 arm64; do \
-		GOOS=linux GOARCH=$$arch CGO_ENABLED=0 $(GO) build -trimpath \
-			-ldflags "-s -w -X github.com/jcftang/slurm-bank/internal/cli.Version=$(SBANK_VERSION)" \
-			-o dist/sbank-linux-$$arch ./cmd/sbank; \
+		if [ "$$arch" = "amd64" ]; then target=x86_64-unknown-linux-gnu; else target=aarch64-unknown-linux-gnu; fi; \
+		$(BLOOD) build --target $$target -o dist/sbank-linux-$$arch; \
 		cp dist/sbank-linux-$$arch dist/sbank; \
 		VERSION=$(SBANK_VERSION) ARCH=$$arch \
 			nfpm package -f nfpm.yaml -p rpm -t dist/; \

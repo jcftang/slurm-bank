@@ -1,0 +1,559 @@
+pub struct UserAccountResult {
+    pub user: str,
+    pub cluster: str,
+    pub default_account: str,
+    pub raw_text: str,
+}
+
+fn validate_policy(p: PolicyFields) -> bool fails { BankError } {
+    let has_any = false
+    if !p.parent.is_empty() { validate_identifier(p.parent, "parent account")?; has_any = true }
+    if !p.org.is_empty() { validate_free_text(p.org, "organization")?; has_any = true }
+    if !p.description.is_empty() { validate_free_text(p.description, "description")?; has_any = true }
+    if !p.partition.is_empty() { validate_identifier(p.partition, "partition")?; has_any = true }
+    if !p.default_account.is_empty() { validate_identifier(p.default_account, "default account")?; has_any = true }
+    if !p.admin_level.is_empty() { validate_admin_level(p.admin_level)?; has_any = true }
+    if !p.qos.is_empty() { validate_slurm_list(p.qos, "QOS")?; has_any = true }
+    if !p.default_qos.is_empty() { validate_identifier(p.default_qos, "default QOS")?; has_any = true }
+    if !p.fairshare.is_empty() { validate_fairshare(p.fairshare)?; has_any = true }
+    if !p.max_jobs.is_empty() { validate_limit_int(p.max_jobs, "MaxJobs")?; has_any = true }
+    if !p.max_submit_jobs.is_empty() { validate_limit_int(p.max_submit_jobs, "MaxSubmitJobs")?; has_any = true }
+    if !p.grp_tres.is_empty() { validate_tres_spec(p.grp_tres, "GrpTRES")?; has_any = true }
+    if !p.max_tres_mins.is_empty() { validate_tres_spec(p.max_tres_mins, "MaxTRESMins")?; has_any = true }
+    has_any
+}
+
+pub struct ProjectCreateOptions {
+    pub cluster: str,
+    pub account: str,
+    pub parent: str,
+    pub org: str,
+    pub description: str,
+    pub qos: str,
+    pub default_qos: str,
+    pub fairshare: str,
+}
+
+pub fn project_create(opts: ProjectCreateOptions) needs { Slurm } fails { BankError } {
+    require_cluster_and_account(opts.cluster, opts.account)?
+    let parent = if opts.parent.is_empty() {
+        "root"
+    } else {
+        validate_identifier(opts.parent, "parent account")?
+        opts.parent.clone()
+    }
+    let policy = PolicyFields {
+        parent: "",
+        org: opts.org.clone(),
+        description: opts.description.clone(),
+        partition: "",
+        default_account: "",
+        admin_level: "",
+        qos: opts.qos.clone(),
+        default_qos: opts.default_qos.clone(),
+        fairshare: opts.fairshare.clone(),
+        max_jobs: "",
+        max_submit_jobs: "",
+        grp_tres: "",
+        max_tres_mins: "",
+    }
+    let _ = validate_policy(policy)?
+    Slurm.create_account(CreateAccountOptions {
+        cluster: opts.cluster.clone(),
+        account: opts.account.clone(),
+        parent: move parent,
+        policy: move policy,
+    })?
+}
+
+pub struct ProjectModifyOptions {
+    pub cluster: str,
+    pub account: str,
+    pub parent: str,
+    pub org: str,
+    pub description: str,
+    pub qos: str,
+    pub default_qos: str,
+    pub fairshare: str,
+    pub max_jobs: str,
+    pub max_submit_jobs: str,
+    pub grp_tres: str,
+}
+
+pub fn project_modify(opts: ProjectModifyOptions) needs { Slurm } fails { BankError } {
+    require_cluster_and_account(opts.cluster, opts.account)?
+    let policy = PolicyFields {
+        parent: opts.parent.clone(),
+        org: opts.org.clone(),
+        description: opts.description.clone(),
+        partition: "",
+        default_account: "",
+        admin_level: "",
+        qos: opts.qos.clone(),
+        default_qos: opts.default_qos.clone(),
+        fairshare: opts.fairshare.clone(),
+        max_jobs: opts.max_jobs.clone(),
+        max_submit_jobs: opts.max_submit_jobs.clone(),
+        grp_tres: opts.grp_tres.clone(),
+        max_tres_mins: "",
+    }
+    if !validate_policy(policy)? {
+        fail bank_err("no modification fields specified")
+    }
+    Slurm.modify_account(ModifyAccountOptions {
+        cluster: opts.cluster.clone(),
+        account: opts.account.clone(),
+        policy: move policy,
+    })?
+}
+
+fn project_set_submit_hold(
+    cluster: str,
+    account: str,
+    max_submit: i64,
+    op: str,
+    reason: str,
+) needs { Slurm, Locker, AuditLedger, std.sys.Clock, HostInfo } fails { BankError } {
+    require_cluster_and_account(cluster, account)?
+    let lk = acquire_audit_lock(cluster, [account.clone()])?
+    defer Locker.unlock(move lk)
+    let rec = Slurm.account_record(cluster, account)?
+    Slurm.set_submit_hold(cluster, rec.name, max_submit)?
+    let entry = enrich_audit_entry(make_audit_entry(
+        op, cluster, rec.name, "all", 0, 0, 0, 0, reason, false,
+    ))
+    AuditLedger.record(entry)?
+}
+
+pub fn project_suspend(
+    cluster: str,
+    account: str,
+    reason: str,
+) needs { Slurm, Locker, AuditLedger, std.sys.Clock, HostInfo } fails { BankError } {
+    project_set_submit_hold(cluster, account, 0, "suspend", reason)?
+}
+
+pub fn project_resume(
+    cluster: str,
+    account: str,
+    reason: str,
+) needs { Slurm, Locker, AuditLedger, std.sys.Clock, HostInfo } fails { BankError } {
+    project_set_submit_hold(cluster, account, -1, "resume", reason)?
+}
+
+pub fn project_coordinator_add(account: str, username: str) needs { Slurm } fails { BankError } {
+    require_flag(account, "account")?
+    require_flag(username, "user")?
+    Slurm.add_coordinator(account, username)?
+}
+
+pub fn project_coordinator_del(account: str, username: str) needs { Slurm } fails { BankError } {
+    require_flag(account, "account")?
+    require_flag(username, "user")?
+    Slurm.delete_coordinator(account, username)?
+}
+
+pub fn project_coordinators(account: str) -> Vec<CoordinatorRow> needs { Slurm } fails { BankError } {
+    if !account.is_empty() {
+        validate_identifier(account, "account")?
+    }
+    Slurm.list_coordinators(account)?
+}
+
+pub fn project_delete(cluster: str, account: str, parent_in: str) needs { Slurm } fails { BankError } {
+    require_cluster_and_account(cluster, account)?
+    let parent = if parent_in.is_empty() {
+        "root"
+    } else {
+        validate_identifier(parent_in, "parent account")?
+        parent_in.clone()
+    }
+    Slurm.delete_account(cluster, account, parent)?
+}
+
+pub fn project_list(cluster: str, verbose: bool, pipe_format: bool) -> ListAccountsResult needs { Slurm } fails { BankError } {
+    if !cluster.is_empty() {
+        validate_identifier(cluster, "cluster")?
+    }
+    Slurm.list_accounts(cluster, verbose, pipe_format)?
+}
+
+pub struct ProjectUserAddOptions {
+    pub cluster: str,
+    pub account: str,
+    pub username: str,
+    pub set_default: bool,
+    pub partition: str,
+    pub qos: str,
+    pub fairshare: str,
+    pub max_tres_mins: str,
+}
+
+pub fn project_user_add(opts: ProjectUserAddOptions) needs { Slurm } fails { BankError } {
+    require_cluster_and_account(opts.cluster, opts.account)?
+    require_flag(opts.username, "user")?
+    let policy = PolicyFields {
+        parent: "",
+        org: "",
+        description: "",
+        partition: opts.partition.clone(),
+        default_account: "",
+        admin_level: "",
+        qos: opts.qos.clone(),
+        default_qos: "",
+        fairshare: opts.fairshare.clone(),
+        max_jobs: "",
+        max_submit_jobs: "",
+        grp_tres: "",
+        max_tres_mins: opts.max_tres_mins.clone(),
+    }
+    let _ = validate_policy(policy)?
+    Slurm.add_project_user(AddProjectUserOptions {
+        cluster: opts.cluster.clone(),
+        account: opts.account.clone(),
+        username: opts.username.clone(),
+        set_default: opts.set_default,
+        policy: move policy,
+    })?
+}
+
+pub fn project_user_del(cluster: str, account: str, username: str) needs { Slurm } fails { BankError } {
+    require_flag(cluster, "cluster")?
+    require_flag(account, "account")?
+    require_flag(username, "user")?
+    Slurm.delete_project_user(cluster, account, username)?
+}
+
+struct ExpireTarget {
+    tres: Tres,
+    before_mins: i64,
+}
+
+pub fn project_expire(
+    cluster: str,
+    account: str,
+    tres_in: str,
+    reason: str,
+) needs { Slurm, Locker, AuditLedger, std.sys.Clock, HostInfo } fails { BankError } {
+    require_cluster_and_account(cluster, account)?
+    let tres_str = if tres_in.is_empty() { "cpu" } else { tres_in.clone() }
+    let is_all = tres_str == "all"
+    let single_tres = if is_all { tres_cpu() } else { parse_tres(tres_str)? }
+
+    let lk = acquire_audit_lock(cluster, [account.clone()])?
+    defer Locker.unlock(move lk)
+    let rec = Slurm.account_record(cluster, account)?
+    let targets: Vec<ExpireTarget> = []
+    if is_all {
+        let cpu_lim = account_limit(rec, tres_cpu())?
+        let before_cpu: i64 = if cpu_lim.set { cpu_lim.mins } else { -1 }
+        targets.push(ExpireTarget { tres: tres_cpu(), before_mins: before_cpu })
+
+        let seen: Set<str> = Set.new()
+        let parts = rec.tres_limits_field.split(",")
+        for raw_item in parts {
+            let item = raw_item.trim()
+            if item.is_empty() {
+                continue
+            }
+            match cut_first(item, "=") {
+                .None => continue,
+                .Some((rk, rv)) => {
+                    let k = rk.trim().clone()
+                    let v = rv.trim()
+                    if k == "cpu" {
+                        continue
+                    }
+                    if seen.contains(k) {
+                        fail bank_err("duplicate $k entries in Slurm TRES data")
+                    }
+                    let _ = seen.insert(k.clone())
+                    let lim = parse_limit_field(v, "$k limit") catch {
+                        e => {
+                            let valid_t = try validate_tres(k)
+                            if valid_t.is_ok() {
+                                fail e
+                            }
+                            continue
+                        }
+                    }
+                    if !lim.set {
+                        continue
+                    }
+                    if (try parse_tres(k)) is .Ok(t) {
+                        targets.push(ExpireTarget { tres: move t, before_mins: lim.mins })
+                    }
+                }
+            }
+        }
+    } else {
+        let lim = account_limit(rec, single_tres)?
+        let before: i64 = if lim.set { lim.mins } else { -1 }
+        targets.push(ExpireTarget { tres: single_tres.clone(), before_mins: before })
+    }
+
+    let updates: Vec<LimitUpdate> = []
+    for tgt in targets {
+        updates.push(LimitUpdate { tres: tgt.tres.raw.clone(), mins: 0 })
+    }
+    Slurm.set_account_limits(cluster, rec.name, updates.view_of())?
+    for tgt in targets {
+        verify_limit_written(cluster, account, tgt.tres, 0)?
+    }
+    for tgt in targets {
+        let delta_hrs: i64 = if tgt.before_mins > 0 { 0 - mins_to_hrs(tgt.before_mins) } else { 0 }
+        let entry = enrich_audit_entry(make_audit_entry(
+            "expire", cluster, rec.name, tgt.tres.raw, delta_hrs, tgt.before_mins, 0, 0, reason, false,
+        ))
+        AuditLedger.record(entry)?
+    }
+}
+
+pub struct UserCreateOptions {
+    pub cluster: str,
+    pub account: str,
+    pub username: str,
+    pub default_account: str,
+    pub admin_level: str,
+    pub qos: str,
+    pub fairshare: str,
+}
+
+pub fn user_create(opts: UserCreateOptions) needs { Slurm } fails { BankError } {
+    require_cluster_and_account(opts.cluster, opts.account)?
+    require_flag(opts.username, "user")?
+    let policy = PolicyFields {
+        parent: "",
+        org: "",
+        description: "",
+        partition: "",
+        default_account: opts.default_account.clone(),
+        admin_level: opts.admin_level.clone(),
+        qos: opts.qos.clone(),
+        default_qos: "",
+        fairshare: opts.fairshare.clone(),
+        max_jobs: "",
+        max_submit_jobs: "",
+        grp_tres: "",
+        max_tres_mins: "",
+    }
+    let _ = validate_policy(policy)?
+    Slurm.create_user(CreateUserOptions {
+        cluster: opts.cluster.clone(),
+        account: opts.account.clone(),
+        username: opts.username.clone(),
+        policy: move policy,
+    })?
+}
+
+pub fn user_delete(cluster: str, account: str, username: str) needs { Slurm } fails { BankError } {
+    require_flag(cluster, "cluster")?
+    require_flag(username, "user")?
+    if !account.is_empty() {
+        validate_identifier(account, "account")?
+    }
+    Slurm.delete_user(cluster, account, username)?
+}
+
+pub struct UserModifyOptions {
+    pub cluster: str,
+    pub account: str,
+    pub username: str,
+    pub default_account: str,
+    pub admin_level: str,
+    pub qos: str,
+    pub default_qos: str,
+    pub fairshare: str,
+    pub max_jobs: str,
+    pub max_submit_jobs: str,
+    pub max_tres_mins: str,
+}
+
+pub fn user_modify(opts: UserModifyOptions) needs { Slurm } fails { BankError } {
+    require_flag(opts.cluster, "cluster")?
+    require_flag(opts.username, "user")?
+    if !opts.account.is_empty() {
+        validate_identifier(opts.account, "account")?
+    }
+    let policy = PolicyFields {
+        parent: "",
+        org: "",
+        description: "",
+        partition: "",
+        default_account: opts.default_account.clone(),
+        admin_level: opts.admin_level.clone(),
+        qos: opts.qos.clone(),
+        default_qos: opts.default_qos.clone(),
+        fairshare: opts.fairshare.clone(),
+        max_jobs: opts.max_jobs.clone(),
+        max_submit_jobs: opts.max_submit_jobs.clone(),
+        grp_tres: "",
+        max_tres_mins: opts.max_tres_mins.clone(),
+    }
+    if !validate_policy(policy)? {
+        fail bank_err("no modification fields specified")
+    }
+    Slurm.modify_user(ModifyUserOptions {
+        cluster: opts.cluster.clone(),
+        account: opts.account.clone(),
+        username: opts.username.clone(),
+        policy: move policy,
+    })?
+}
+
+pub fn user_list(cluster: str, account: str, username: str, verbose: bool, pipe_format: bool) -> ListUsersResult needs { Slurm } fails { BankError } {
+    if !cluster.is_empty() { validate_identifier(cluster, "cluster")? }
+    if !account.is_empty() { validate_identifier(account, "account")? }
+    if !username.is_empty() { validate_identifier(username, "user")? }
+    Slurm.list_users(ListUsersOptions {
+        cluster: cluster.clone(),
+        account: account.clone(),
+        username: username.clone(),
+        verbose: verbose,
+        pipe_format: pipe_format,
+    })?
+}
+
+pub fn user_default_account(cluster: str, username_in: str) -> str needs { Slurm, HostInfo } fails { BankError } {
+    let username = if username_in.is_empty() { HostInfo.username() } else { username_in.clone() }
+    if !username.is_empty() {
+        validate_identifier(username, "user")?
+    }
+    if !cluster.is_empty() {
+        validate_identifier(cluster, "cluster")?
+    }
+    Slurm.default_account(cluster, username)?
+}
+
+pub fn user_account(cluster: str, username_in: str, verbose: bool) -> UserAccountResult needs { Slurm, HostInfo } fails { BankError } {
+    let username = if username_in.is_empty() { HostInfo.username() } else { username_in.clone() }
+    if !username.is_empty() {
+        validate_identifier(username, "user")?
+    }
+    if !cluster.is_empty() {
+        validate_identifier(cluster, "cluster")?
+    }
+    if verbose {
+        let raw = Slurm.default_account_verbose(cluster, username)?
+        return UserAccountResult { user: move username, cluster: cluster.clone(), default_account: "", raw_text: move raw }
+    }
+    let acct = Slurm.default_account(cluster, username)?
+    UserAccountResult { user: move username, cluster: cluster.clone(), default_account: move acct, raw_text: "" }
+}
+
+pub fn submit_job(script_path: str) needs { std.sys.Fs, Slurm, HostInfo, std.sys.Clock, DebugLog, Output } fails { BankError } {
+    if script_path.is_empty() {
+        fail bank_err("must specify job script name")
+    }
+    let directives = parse_sbatch_file(script_path)?
+    let username = HostInfo.username()
+    Output.write_err("log: Getting balance for $username\n")
+
+    let empty_opts = StatementOptions {
+        cluster: "",
+        account: "",
+        raw_account: "",
+        user: "",
+        start_date: "",
+        end_date: "",
+        all: false,
+        user_only: false,
+        show_committed: false,
+        tres: "",
+    }
+    match (try balance_statement(empty_opts)) {
+        .Err(e) => Output.write_err("warn: unable to retrieve balance: ${e.msg}\n"),
+        .Ok(rep) => {
+            let formatted = format_balance_report(rep, "text") catch {
+                fe => {
+                    Output.write_err("warn: unable to format balance: ${fe.msg}\n")
+                    ""
+                }
+            }
+            if !formatted.is_empty() {
+                Output.write_out(formatted)
+            }
+        }
+    }
+
+    Output.write_err("log: Checking script before submitting\n")
+    let res = balance_check_parsed_script(directives, "", "cpu") catch {
+        e => fail bank_err("balance check failed (${e.msg}); not submitting $script_path")
+    }
+    for w in res.warnings {
+        Output.write_err("warn: $w\n")
+    }
+    let check_txt = format_balance_check(res, "text", true) catch {
+        e => fail bank_err("balance check failed (${e.msg}); not submitting $script_path")
+    }
+    Output.write_out(check_txt)
+    if !res.sufficient {
+        fail bank_err("balance check failed; not submitting $script_path")
+    }
+
+    Output.write_err("log: sbatch'ing the script\n")
+    let bout = Slurm.submit_batch(script_path)
+    if !bout.stdout.is_empty() {
+        Output.write_out(bout.stdout)
+    }
+    if !bout.stderr.is_empty() {
+        Output.write_err(bout.stderr)
+    }
+    if !bout.ok {
+        fail bank_err(bout.err_msg)
+    }
+}
+
+pub fn refund_job(
+    cluster_in: str,
+    account_in: str,
+    job_id: i64,
+    tres: str,
+    reason: str,
+    forced: bool,
+) needs { Slurm, Locker, AuditLedger, std.sys.Clock, HostInfo, DebugLog } fails { BankError } {
+    if job_id <= 0 {
+        fail bank_err("jobid must be greater than 0")
+    }
+    let t = parse_tres(tres)?
+    let account = account_in.clone()
+    if !account.is_empty() {
+        validate_identifier(account, "account")?
+    }
+    let cluster = cluster_in.clone()
+    let sacct_cluster = ""
+    if !cluster.is_empty() {
+        validate_identifier(cluster, "cluster")?
+        sacct_cluster = cluster.clone()
+    } else {
+        let c = cluster_local() catch {
+            BankError { .. } => fail bank_err("no cluster specified, and unable to determine local cluster")
+        }
+        if c.is_empty() {
+            fail bank_err("no cluster specified, and unable to determine local cluster")
+        }
+        cluster = c
+    }
+
+    let hours: i64 = 0
+    if tres_is_cpu(t) {
+        let jr = Slurm.job_cpu_time(sacct_cluster, account, job_id)?
+        account = jr.account
+        hours = parse_slurm_time_to_hours(jr.cpu_time) catch {
+            BankError { .. } => fail bank_err("failed to calculate hours from CPUTime '${jr.cpu_time}'")
+        }
+    } else {
+        let jr = Slurm.job_tres_elapsed(sacct_cluster, account, job_id)?
+        account = jr.account
+        let tres_count = parse_alloc_tres(jr.alloc_tres, t) catch {
+            e => fail bank_err("jobid $job_id: ${e.msg}")
+        }
+        let elapsed_secs = parse_slurm_time_to_seconds(jr.elapsed) catch {
+            BankError { .. } => fail bank_err("failed to parse Elapsed '${jr.elapsed}' for jobid $job_id")
+        }
+        let total_tres_secs = safe_mul(tres_count, elapsed_secs)?
+        hours = round_secs_to_hours(total_tres_secs, "refund time overflows safe range for jobid $job_id")?
+    }
+
+    let _ = deposit_core(cluster, account, "$hours", t.raw, "refund", job_id, reason, forced)?
+}

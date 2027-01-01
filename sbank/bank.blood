@@ -1,0 +1,412 @@
+pub service DebugLog {
+    fn log(msg: str)
+}
+
+pub layer DebugLog.Off: DebugLog {
+    fn log(_msg: str) {}
+}
+
+pub layer DebugLog.Stderr: DebugLog needs { std.sys.Stdio } {
+    fn log(msg: str) {
+        std.sys.Stdio.eprintln("DEBUG: $msg")
+    }
+}
+
+@derive(Copy)
+pub struct TresShareState {
+    pub limit_set: bool,
+    pub limit: i64,
+    pub used: i64,
+    pub run: i64,
+    pub committed: i64,
+}
+
+pub fn account_limit(rec: SlurmAccount, t: Tres) -> Limit fails { BankError } {
+    if tres_is_cpu(t) {
+        return parse_limit_field(rec.cpu_limit_field, "CPU limit")?
+    }
+    let m = parse_tres_map(rec.tres_limits_field)?
+    tres_map_limit(m, t, "${t.raw} limit")?
+}
+
+fn require_cluster_tres(cluster: str, t: Tres) needs { Slurm } fails { BankError } {
+    let raw_tres = Slurm.cluster_tres(cluster)?
+    let m = parse_tres_map(raw_tres)?
+    if tres_map_lookup(m, t.raw).is_none() {
+        fail bank_err("cluster $cluster does not report ${t.raw} as a tracked TRES; configure AccountingStorageTRES=${t.raw} and restart/reconfigure Slurm as required")
+    }
+}
+
+fn require_tres_enforcement(cluster: str, t: Tres) needs { Slurm } fails { BankError } {
+    let cfg = Slurm.cluster_config(cluster)?
+    let label = tres_hour_label(t)
+    if ascii_lower(cfg.priority_type.trim()) != "priority/multifactor" {
+        fail bank_err("$label banking requires PriorityType=priority/multifactor on $cluster")
+    }
+    if !config_has_tres(cfg, t.raw) {
+        fail bank_err("$label banking requires AccountingStorageTRES to include ${t.raw} on $cluster")
+    }
+    if !config_enforces_limits(cfg) {
+        fail bank_err("$label banking requires AccountingStorageEnforce to include limits (safe or all also qualify)")
+    }
+}
+
+fn read_tres_share_state(cluster: str, rec: SlurmAccount, t: Tres) -> TresShareState needs { Slurm } fails { BankError } {
+    let raw = Slurm.live_share_state(cluster, rec.name, rec.assoc_id)?
+    let db_lim = account_limit(rec, t)?
+    let share_lim_map = parse_tres_map(raw.limits_field)?
+    let share_lim = tres_map_limit(share_lim_map, t, "sshare ${t.raw} limit")?
+
+    if db_lim.set != share_lim.set {
+        fail bank_err("database and slurmctld disagree on whether the ${t.raw} limit is set; retry after accounting state synchronizes")
+    }
+
+    let limit_set = false
+    let limit_val: i64 = 0
+    if db_lim.set {
+        if db_lim.mins != share_lim.mins {
+            fail bank_err("database ${t.raw} limit (${db_lim.mins}) does not match slurmctld (${share_lim.mins}); retry after accounting state synchronizes")
+        }
+        limit_set = true
+        limit_val = db_lim.mins
+    }
+
+    let used_val: i64 = 0
+    let raw_map = parse_tres_map(raw.raw_field)?
+    if tres_map_lookup(raw_map, t.raw) is .Some(v) {
+        used_val = parse_uint(v, "${t.raw} used minutes")?
+    }
+
+    let run_val: i64 = 0
+    let run_map = parse_tres_map(raw.run_field)?
+    if tres_map_lookup(run_map, t.raw) is .Some(v) {
+        run_val = parse_uint(v, "${t.raw} running commitment minutes")?
+    }
+
+    // Reserve two extra minutes for sshare sub-minute truncation on GrpTRESRaw and TRESRunMins.
+    let committed = safe_add(used_val, run_val)?
+    committed = safe_add(committed, 2)?
+    TresShareState {
+        limit_set: limit_set,
+        limit: limit_val,
+        used: used_val,
+        run: run_val,
+        committed: committed,
+    }
+}
+
+pub fn verify_limit_unchanged(cluster: str, account: str, t: Tres, expected: i64) needs { Slurm } fails { BankError } {
+    let rec = Slurm.account_record(cluster, account)?
+    let lim = account_limit(rec, t)?
+    if !lim.set {
+        fail bank_err("${tres_limit_key(t)} limit became unset concurrently; no update was made")
+    }
+    if lim.mins != expected {
+        fail bank_err("${tres_limit_key(t)} limit changed concurrently (${lim.mins}, expected $expected); no update was made")
+    }
+}
+
+pub fn verify_limit_written(cluster: str, account: str, t: Tres, expected: i64) needs { Slurm } fails { BankError } {
+    let rec = Slurm.account_record(cluster, account)?
+    let lim = account_limit(rec, t)?
+    if !lim.set {
+        fail bank_err("${tres_limit_key(t)} update returned success but the limit is now unset")
+    }
+    if lim.mins != expected {
+        fail bank_err("${tres_limit_key(t)} update returned success but read-back was ${lim.mins}, expected $expected")
+    }
+}
+
+pub fn acquire_audit_lock(cluster: str, accounts: [str]) -> LockHandle needs { AuditLedger, Locker } fails { BankError } {
+    AuditLedger.verify_writable()?
+    Locker.lock(cluster, accounts)?
+}
+
+pub struct DepositResult {
+    pub before_mins: i64,
+    pub after_mins: i64,
+    pub committed: bool,
+    pub err_msg: str,
+}
+
+fn deposit_unlocked_inner(
+    cluster: str,
+    account: str,
+    hours: i64,
+    minutes: i64,
+    t: Tres,
+    op: str,
+    job_id: i64,
+    reason: str,
+    forced: bool,
+) -> DepositResult needs { Slurm, AuditLedger, std.sys.Clock, HostInfo, DebugLog } {
+    if op == "refund" && job_id > 0 && !forced {
+        let dup_ts = AuditLedger.find_refund(cluster, job_id, t.raw) catch {
+            e => return DepositResult { before_mins: 0, after_mins: 0, committed: false, err_msg: e.msg }
+        }
+        if !dup_ts.is_empty() {
+            return DepositResult {
+                before_mins: 0,
+                after_mins: 0,
+                committed: false,
+                err_msg: "job $job_id on $cluster (${t.raw}) was already refunded on $dup_ts; pass --force to override",
+            }
+        }
+    }
+
+    let rec = Slurm.account_record(cluster, account) catch {
+        e => return DepositResult { before_mins: 0, after_mins: 0, committed: false, err_msg: e.msg }
+    }
+
+    let prev_limit: i64 = 0
+    let new_limit: i64 = 0
+    if tres_is_cpu(t) {
+        let lim = account_limit(rec, t) catch {
+            e => return DepositResult { before_mins: 0, after_mins: 0, committed: false, err_msg: e.msg }
+        }
+        if !lim.set {
+            return DepositResult {
+                before_mins: 0,
+                after_mins: 0,
+                committed: false,
+                err_msg: "CPU limit is unset; refusing to assume an unset account-level limit has a zero balance",
+            }
+        }
+        prev_limit = lim.mins
+        new_limit = safe_add(prev_limit, minutes) catch {
+            e => return DepositResult { before_mins: 0, after_mins: 0, committed: false, err_msg: e.msg }
+        }
+        verify_limit_unchanged(cluster, account, t, prev_limit) catch {
+            e => return DepositResult { before_mins: 0, after_mins: 0, committed: false, err_msg: e.msg }
+        }
+        DebugLog.log("Updating CPU account limit: $prev_limit + $minutes = $new_limit minutes")
+    } else {
+        if rec.parent_name.is_empty() {
+            return DepositResult {
+                before_mins: 0,
+                after_mins: 0,
+                committed: false,
+                err_msg: "${t.raw} banking is not supported on the root association because Slurm does not enforce GrpTRESMins there",
+            }
+        }
+        require_cluster_tres(cluster, t) catch {
+            e => return DepositResult { before_mins: 0, after_mins: 0, committed: false, err_msg: e.msg }
+        }
+        require_tres_enforcement(cluster, t) catch {
+            e => return DepositResult { before_mins: 0, after_mins: 0, committed: false, err_msg: e.msg }
+        }
+        let st = read_tres_share_state(cluster, rec, t) catch {
+            e => return DepositResult { before_mins: 0, after_mins: 0, committed: false, err_msg: e.msg }
+        }
+        if st.limit_set {
+            prev_limit = st.limit
+            new_limit = safe_add(st.limit, minutes) catch {
+                e => return DepositResult { before_mins: 0, after_mins: 0, committed: false, err_msg: e.msg }
+            }
+            verify_limit_unchanged(cluster, account, t, st.limit) catch {
+                e => return DepositResult { before_mins: 0, after_mins: 0, committed: false, err_msg: e.msg }
+            }
+        } else {
+            rec = Slurm.account_record(cluster, account) catch {
+                e => return DepositResult { before_mins: 0, after_mins: 0, committed: false, err_msg: e.msg }
+            }
+            st = read_tres_share_state(cluster, rec, t) catch {
+                e => return DepositResult { before_mins: 0, after_mins: 0, committed: false, err_msg: e.msg }
+            }
+            if st.limit_set {
+                return DepositResult {
+                    before_mins: 0,
+                    after_mins: 0,
+                    committed: false,
+                    err_msg: "${t.raw} limit changed while initializing the bank; retry",
+                }
+            }
+            prev_limit = -1
+            new_limit = safe_add(st.committed, minutes) catch {
+                e => return DepositResult { before_mins: 0, after_mins: 0, committed: false, err_msg: e.msg }
+            }
+        }
+        DebugLog.log("Updating ${t.raw} allocation to $new_limit minutes")
+    }
+
+    let update = LimitUpdate { tres: t.raw.clone(), mins: new_limit }
+    Slurm.set_account_limits(cluster, rec.name, [move update]) catch {
+        e => return DepositResult { before_mins: 0, after_mins: 0, committed: false, err_msg: e.msg }
+    }
+    verify_limit_written(cluster, account, t, new_limit) catch {
+        e => return DepositResult { before_mins: prev_limit, after_mins: new_limit, committed: true, err_msg: e.msg }
+    }
+    let entry = enrich_audit_entry(make_audit_entry(
+        op, cluster, rec.name, t.raw, hours, prev_limit, new_limit, job_id, reason, forced,
+    ))
+    AuditLedger.record(entry) catch {
+        e => return DepositResult { before_mins: prev_limit, after_mins: new_limit, committed: true, err_msg: e.msg }
+    }
+    DepositResult { before_mins: prev_limit, after_mins: new_limit, committed: true, err_msg: "" }
+}
+
+pub fn deposit_core(
+    cluster: str,
+    account: str,
+    time_str: str,
+    tres: str,
+    op: str,
+    job_id: i64,
+    reason: str,
+    forced: bool,
+) -> (i64, i64) needs { Slurm, Locker, AuditLedger, std.sys.Clock, HostInfo, DebugLog } fails { BankError } {
+    require_cluster_and_account(cluster, account)?
+    let t = parse_tres(tres)?
+    if time_str == "0" {
+        return (0, 0)
+    }
+    let (hours, minutes) = parse_hours(time_str)?
+    let lk = acquire_audit_lock(cluster, [account.clone()])?
+    defer Locker.unlock(move lk)
+    let dr = deposit_unlocked_inner(cluster, account, hours, minutes, t, op, job_id, reason, forced)
+    if !dr.err_msg.is_empty() {
+        fail bank_err(dr.err_msg)
+    }
+    (dr.before_mins, dr.after_mins)
+}
+
+pub fn deposit(
+    cluster: str,
+    account: str,
+    time_str: str,
+    tres: str,
+    reason: str,
+) needs { Slurm, Locker, AuditLedger, std.sys.Clock, HostInfo, DebugLog } fails { BankError } {
+    let _ = deposit_core(cluster, account, time_str, tres, "deposit", 0, reason, false)?
+}
+
+fn deduct_unlocked(
+    cluster: str,
+    account: str,
+    time_str: str,
+    hours: i64,
+    minutes: i64,
+    t: Tres,
+    op: str,
+    reason: str,
+) needs { Slurm, AuditLedger, std.sys.Clock, HostInfo, DebugLog } fails { BankError } {
+    let rec = Slurm.account_record(cluster, account)?
+    let expected: i64 = 0
+    let new_limit: i64 = 0
+
+    if tres_is_cpu(t) {
+        let lim = account_limit(rec, t)?
+        if !lim.set {
+            fail bank_err("CPU limit is unset; refusing to deduct from an account with no account-level CPU limit")
+        }
+        expected = lim.mins
+        if expected < minutes {
+            fail bank_err("cannot deduct $time_str CPU-hours; configured allocation is only $expected CPU-minutes")
+        }
+        new_limit = expected - minutes
+        verify_limit_unchanged(cluster, account, t, expected)?
+        DebugLog.log("Updating CPU account limit: $expected - $minutes = $new_limit minutes")
+    } else {
+        if rec.parent_name.is_empty() {
+            fail bank_err("${t.raw} banking is not supported on the root association because Slurm does not enforce GrpTRESMins there")
+        }
+        require_cluster_tres(cluster, t)?
+        require_tres_enforcement(cluster, t)?
+        let st = read_tres_share_state(cluster, rec, t)?
+        if !st.limit_set {
+            fail bank_err("no account-level ${t.raw} limit is set; initialize a finite bank with sbank deposit first")
+        }
+        expected = st.limit
+        let withdrawable: i64 = if expected > st.committed { expected - st.committed } else { 0 }
+        let unit = tres_unit_prefix(t)
+        if minutes > withdrawable {
+            fail bank_err("cannot deduct $time_str $unit-hours; only $withdrawable $unit-minutes are withdrawable after effective usage and running-job commitments")
+        }
+
+        // Refresh immediately before lowering the limit.
+        rec = Slurm.account_record(cluster, account)?
+        st = read_tres_share_state(cluster, rec, t)?
+        if !st.limit_set {
+            fail bank_err("${t.raw} limit became unset concurrently; no deduction was made")
+        }
+        if st.limit != expected {
+            fail bank_err("${t.raw} limit changed concurrently (${st.limit}, expected $expected); no deduction was made")
+        }
+        withdrawable = if expected > st.committed { expected - st.committed } else { 0 }
+        if minutes > withdrawable {
+            fail bank_err("cannot deduct $time_str $unit-hours after refreshing running commitments; only $withdrawable $unit-minutes are withdrawable")
+        }
+        new_limit = expected - minutes
+        DebugLog.log("Updating ${t.raw} allocation: $expected - $minutes = $new_limit minutes")
+    }
+
+    let update = LimitUpdate { tres: t.raw.clone(), mins: new_limit }
+    Slurm.set_account_limits(cluster, rec.name, [move update])?
+    verify_limit_written(cluster, account, t, new_limit)?
+    let entry = enrich_audit_entry(make_audit_entry(
+        op, cluster, rec.name, t.raw, 0 - hours, expected, new_limit, 0, reason, false,
+    ))
+    AuditLedger.record(entry)?
+}
+
+pub fn deduct(
+    cluster: str,
+    account: str,
+    time_str: str,
+    tres: str,
+    reason: str,
+) needs { Slurm, Locker, AuditLedger, std.sys.Clock, HostInfo, DebugLog } fails { BankError } {
+    require_cluster_and_account(cluster, account)?
+    let t = parse_tres(tres)?
+    let (hours, minutes) = parse_hours(time_str)?
+    let lk = acquire_audit_lock(cluster, [account.clone()])?
+    defer Locker.unlock(move lk)
+    deduct_unlocked(cluster, account, time_str, hours, minutes, t, "deduct", reason)?
+}
+
+pub fn transfer(
+    cluster: str,
+    from_account: str,
+    to_account: str,
+    time_str: str,
+    tres: str,
+    reason: str,
+) needs { Slurm, Locker, AuditLedger, std.sys.Clock, HostInfo, DebugLog } fails { BankError } {
+    require_cluster_and_account(cluster, from_account)?
+    require_flag(to_account, "destination account")?
+    if eq_ignore_ascii_case(from_account, to_account) {
+        fail bank_err("source and destination accounts must be different")
+    }
+    let t = parse_tres(tres)?
+    let (hours, minutes) = parse_hours(time_str)?
+
+    let lk = acquire_audit_lock(cluster, [from_account.clone(), to_account.clone()])?
+    defer Locker.unlock(move lk)
+    let dst_rec = Slurm.account_record(cluster, to_account) catch {
+        e => fail bank_err("destination account check failed: ${e.msg}")
+    }
+    if tres_is_cpu(t) {
+        let lim = account_limit(dst_rec, t)?
+        if !lim.set {
+            fail bank_err("destination account ${dst_rec.name} has unset CPU limit; refusing transfer")
+        }
+    } else if dst_rec.parent_name.is_empty() {
+        fail bank_err("${t.raw} banking is not supported on destination root association")
+    }
+
+    let out_reason = if reason.is_empty() { "to=$to_account" } else { "to=$to_account $reason" }
+    let in_reason = if reason.is_empty() { "from=$from_account" } else { "from=$from_account $reason" }
+
+    deduct_unlocked(cluster, from_account, time_str, hours, minutes, t, "transfer_out", out_reason)?
+    let credit = deposit_unlocked_inner(cluster, to_account, hours, minutes, t, "transfer_in", 0, in_reason, false)
+    if !credit.err_msg.is_empty() {
+        if credit.committed {
+            fail bank_err("transfer credit to $to_account committed in Slurm but post-write check failed (not rolling back to avoid duplicating hours): ${credit.err_msg}")
+        }
+        let rb = deposit_unlocked_inner(cluster, from_account, hours, minutes, t, "transfer_rollback", 0, "rollback: ${credit.err_msg}", false)
+        if !rb.err_msg.is_empty() {
+            fail bank_err("transfer credit to $to_account failed (${credit.err_msg}) AND rollback to $from_account failed (${rb.err_msg})")
+        }
+        fail bank_err("transfer credit to $to_account failed (source $from_account rolled back): ${credit.err_msg}")
+    }
+}

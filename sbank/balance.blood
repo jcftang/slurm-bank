@@ -1,0 +1,673 @@
+pub struct StatementOptions {
+    pub cluster: str,
+    pub account: str,
+    pub raw_account: str,
+    pub user: str,
+    pub start_date: str,
+    pub end_date: str,
+    pub all: bool,
+    pub user_only: bool,
+    pub show_committed: bool,
+    pub tres: str,
+}
+
+pub struct BalanceUser {
+    pub user: str,
+    pub usage: i64,
+    pub current: bool,
+}
+
+pub struct BalanceAccount {
+    pub account: str,
+    pub usage: i64,
+    pub limit: Option<i64>,
+    pub available: Option<i64>,
+    pub running: Option<i64>,
+    pub effective_available: Option<i64>,
+    pub users: Vec<BalanceUser>,
+}
+
+pub struct BalanceReport {
+    pub cluster: str,
+    pub tres: str,
+    pub unit: str,
+    pub historical: bool,
+    pub start_date: str,
+    pub end_date: str,
+    pub accounts: Vec<BalanceAccount>,
+    pub raw: bool,
+    pub raw_account: str,
+    pub raw_available: Option<i64>,
+    pub show_committed: bool,
+    pub multiple_users: bool,
+    pub multiple_accs: bool,
+    pub current_user: str,
+}
+
+pub struct RawBalanceResult {
+    pub cluster: str,
+    pub account: str,
+    pub tres: str,
+    pub unit: str,
+    pub available: Option<i64>,
+}
+
+pub struct BalanceCheckRequest {
+    pub cluster: str,
+    pub account: str,
+    pub tres: str,
+    pub requested_hours: i64,
+}
+
+pub struct BalanceCheckResult {
+    pub cluster: str,
+    pub account: str,
+    pub tres: str,
+    pub current_balance: i64,
+    pub requested_hours: i64,
+    pub expected_balance: i64,
+    pub sufficient: bool,
+    pub warnings: Vec<str>,
+}
+
+struct StatementReq {
+    cluster: str,
+    tres: Tres,
+    account_name: str,
+    this_user: str,
+    show_all_users: bool,
+    show_all_accs: bool,
+    show_unformatted: bool,
+    show_committed: bool,
+    use_sreport: bool,
+    sreport_start: str,
+    sreport_end: str,
+}
+
+fn default_sreport_end_date() -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let plus_48h = std.time.Timestamp { ns: now.ns + 48 * 3600 * 1000000000 }
+    std.time.format_date(std.time.utc(plus_48h).date)
+}
+
+fn normalize_statement_request(opts: StatementOptions) -> StatementReq needs { Slurm, HostInfo, std.sys.Clock } fails { BankError } {
+    let t = parse_tres(opts.tres)?
+    let cluster = ""
+    let account_name = ""
+    let show_all_users = true
+    let show_all_accs = false
+    let show_unformatted = false
+    let this_user = ""
+    let sreport_start = ""
+    let sreport_end = ""
+
+    if !opts.cluster.is_empty() {
+        validate_strict_identifier(opts.cluster, "cluster name")?
+        cluster = opts.cluster.clone()
+    }
+
+    if !opts.raw_account.is_empty() {
+        validate_strict_identifier(opts.raw_account, "account name")?
+        show_unformatted = true
+        show_all_users = false
+        account_name = ascii_upper(opts.raw_account)
+    }
+
+    if !opts.account.is_empty() {
+        if show_unformatted {
+            fail bank_err("the '-b' and '-a' options cannot be combined. Exiting..")
+        }
+        validate_strict_identifier(opts.account, "account name")?
+        account_name = ascii_upper(opts.account)
+    }
+
+    if opts.all {
+        if show_unformatted {
+            fail bank_err("the '-b' and '-A' options cannot be combined. Exiting..")
+        }
+        show_all_accs = true
+    }
+
+    if !opts.user.is_empty() {
+        validate_strict_identifier(opts.user, "username")?
+        this_user = opts.user.clone()
+    } else {
+        this_user = HostInfo.actor()
+        if !this_user.is_empty() {
+            validate_strict_identifier(this_user, "username")?
+        }
+    }
+
+    if opts.user_only {
+        show_all_users = false
+    }
+    if !show_all_users && show_all_accs {
+        fail bank_err("the '-U' and '-A' options cannot be combined. Exiting..")
+    }
+
+    let use_sreport = !opts.start_date.is_empty()
+    if !opts.end_date.is_empty() && !use_sreport {
+        fail bank_err("end date (-e) requires a start date (-s)")
+    }
+    if use_sreport {
+        if !is_yyyymmdd(opts.start_date) {
+            fail bank_err("invalid start date '${opts.start_date}': expected yyyy-mm-dd")
+        }
+        if show_unformatted {
+            fail bank_err("the 'sreport' parameter doesn't make sense for the unformatted balance query. Exiting..")
+        }
+        sreport_start = opts.start_date.clone()
+        if !opts.end_date.is_empty() {
+            if !is_yyyymmdd(opts.end_date) {
+                fail bank_err("invalid end date '${opts.end_date}': expected yyyy-mm-dd")
+            }
+            sreport_end = opts.end_date.clone()
+        } else {
+            sreport_end = default_sreport_end_date()
+        }
+    }
+
+    if cluster.is_empty() {
+        let c = cluster_local() catch {
+            BankError { .. } => fail bank_err("Unable to determine local cluster name via scontrol. Exiting..")
+        }
+        validate_strict_identifier(c, "cluster name")?
+        cluster = c
+    }
+
+    StatementReq {
+        cluster: move cluster,
+        tres: move t,
+        account_name: move account_name,
+        this_user: move this_user,
+        show_all_users: show_all_users,
+        show_all_accs: show_all_accs,
+        show_unformatted: show_unformatted,
+        show_committed: opts.show_committed,
+        use_sreport: use_sreport,
+        sreport_start: move sreport_start,
+        sreport_end: move sreport_end,
+    }
+}
+
+fn load_statement_limits(cluster: str, t: Tres) -> Map<str, i64> needs { Slurm } fails { BankError } {
+    let raw_limits = Slurm.account_limits(cluster, t.raw)?
+    let acc_limits: Map<str, i64> = Map.new()
+    let raw_keys: Vec<str> = []
+    raw_limits.for_each { k, _v => raw_keys.push(k.clone()) }
+    for raw_acct in raw_keys {
+        let limit_field = raw_limits.lookup(raw_acct) ?? ""
+        let acct = ascii_upper(raw_acct)
+        if tres_is_cpu(t) {
+            if is_decimal_number(limit_field) {
+                acc_limits.insert(move acct, round_float_str(limit_field))
+            } else if !acc_limits.contains(acct) {
+                acc_limits.insert(move acct, 0)
+            }
+        } else {
+            let m = parse_tres_map(limit_field)?
+            match tres_map_lookup(m, t.raw) {
+                .Some(val_str) => {
+                    if val_str != "-1" && is_decimal_number(val_str) {
+                        acc_limits.insert(move acct, round_float_str(val_str))
+                    } else if !acc_limits.contains(acct) {
+                        acc_limits.insert(move acct, 0)
+                    }
+                }
+                .None => {
+                    if !acc_limits.contains(acct) {
+                        acc_limits.insert(move acct, 0)
+                    }
+                }
+            }
+        }
+    }
+    acc_limits
+}
+
+struct LoadedUsers {
+    user_usage: Map<str, Map<str, i64>>,
+    my_accs: Vec<str>,
+}
+
+fn load_statement_users(
+    req: StatementReq,
+    acct_param: str,
+    user_param: str,
+    populate_my_accs: bool,
+) -> LoadedUsers needs { Slurm } fails { BankError } {
+    if !acct_param.is_empty() {
+        validate_strict_identifier(acct_param, "account")?
+    }
+    if !user_param.is_empty() {
+        validate_strict_identifier(user_param, "username")?
+    }
+    let rows = Slurm.account_users(req.cluster, acct_param, user_param)?
+    let user_usage: Map<str, Map<str, i64>> = Map.new()
+    let acct_up = ascii_upper(acct_param)
+    for row in rows {
+        let acct = ascii_upper(row.account)
+        if !acct_param.is_empty() && acct != acct_up {
+            continue
+        }
+        if !user_param.is_empty() && row.user != user_param {
+            continue
+        }
+        let inner = user_usage.remove(acct) ?? Map.new()
+        inner.insert(row.user.clone(), 0)
+        user_usage.insert(move acct, move inner)
+    }
+
+    let my_accs: Vec<str> = []
+    if populate_my_accs {
+        let accts: Vec<str> = []
+        user_usage.for_each { k, _v => accts.push(k.clone()) }
+        accts.sort()
+        for a in accts {
+            let keep = if !req.this_user.is_empty() {
+                match user_usage.get_view(a) {
+                    .Some(inner) => inner.contains(req.this_user),
+                    .None => false,
+                }
+            } else {
+                false
+            }
+            if keep {
+                my_accs.push(a.clone())
+            } else {
+                let _ = user_usage.remove(a)
+            }
+        }
+    }
+    LoadedUsers { user_usage: move user_usage, my_accs: move my_accs }
+}
+
+struct LoadedUsage {
+    acc_usage: Map<str, i64>,
+    acc_running: Map<str, i64>,
+}
+
+fn load_statement_usage(
+    req: StatementReq,
+    accounts: [str],
+    balance_only: bool,
+    this_user_only: bool,
+    acc_limits: Map<str, i64>,
+    mut user_usage: Map<str, Map<str, i64>>,
+) -> LoadedUsage needs { Slurm } fails { BankError } {
+    if accounts.is_empty() {
+        if req.use_sreport {
+            fail bank_err("Unable to run sreport as the account list is empty (the user/account doesn't exist on the cluster perhaps)")
+        }
+        fail bank_err("Unable to run sshare as the account list is empty (the user/account doesn't exist on the cluster perhaps)")
+    }
+    let acct_vec: Vec<str> = []
+    let requested: Set<str> = Set.new()
+    for i in 0..accounts.len() {
+        let a = accounts[i]
+        acct_vec.push(a.clone())
+        let _ = requested.insert(ascii_upper(a))
+    }
+    let acct_csv = std.text.join(acct_vec, ",")
+    validate_slurm_list(acct_csv, "account list")?
+
+    let rows: Vec<UsageRow> = if req.use_sreport {
+        Slurm.historical_usage(HistoryQuery {
+            cluster: req.cluster.clone(),
+            accounts: move acct_vec,
+            start_date: req.sreport_start.clone(),
+            end_date: req.sreport_end.clone(),
+            tres: req.tres.raw.clone(),
+        })?
+    } else {
+        let user_filter = if this_user_only {
+            validate_strict_identifier(req.this_user, "username")?
+            req.this_user.clone()
+        } else {
+            ""
+        }
+        Slurm.live_usage(UsageQuery {
+            cluster: req.cluster.clone(),
+            accounts: move acct_vec,
+            user: move user_filter,
+            tres: req.tres.raw.clone(),
+            show_committed: req.show_committed,
+        })?
+    }
+
+    let acc_usage: Map<str, i64> = Map.new()
+    let acc_running: Map<str, i64> = Map.new()
+    for row in rows {
+        let acct = ascii_upper(row.account)
+        if !requested.contains(acct) {
+            continue
+        }
+        if !acc_limits.contains(acct) {
+            continue
+        }
+        if row.user.is_empty() {
+            acc_usage.insert(acct.clone(), row.used_mins)
+            if req.show_committed {
+                acc_running.insert(move acct, row.run_mins)
+            }
+            continue
+        }
+        if balance_only {
+            continue
+        }
+        if this_user_only {
+            if !req.this_user.is_empty() && row.user == req.this_user {
+                let inner = user_usage.remove(acct) ?? Map.new()
+                inner.insert(req.this_user.clone(), row.used_mins)
+                user_usage.insert(move acct, move inner)
+            }
+        } else {
+            let inner = user_usage.remove(acct) ?? Map.new()
+            inner.insert(row.user.clone(), row.used_mins)
+            user_usage.insert(move acct, move inner)
+        }
+    }
+    LoadedUsage { acc_usage: move acc_usage, acc_running: move acc_running }
+}
+
+fn build_balance_report(
+    req: StatementReq,
+    acc_limits: Map<str, i64>,
+    acc_usage: Map<str, i64>,
+    acc_running: Map<str, i64>,
+    user_usage: Map<str, Map<str, i64>>,
+    multiple_users: bool,
+    multiple_accs: bool,
+    include_root: bool,
+) -> BalanceReport {
+    let account_list: Vec<str> = []
+    user_usage.for_each { k, _v => account_list.push(k.clone()) }
+    account_list.sort()
+
+    if include_root {
+        let ordered: Vec<str> = []
+        let has_root = false
+        for a in account_list {
+            if a == "ROOT" {
+                has_root = true
+            }
+        }
+        if has_root {
+            ordered.push("ROOT")
+            for a in account_list {
+                if a != "ROOT" {
+                    ordered.push(a.clone())
+                }
+            }
+            account_list = ordered
+        }
+    }
+
+    let accounts: Vec<BalanceAccount> = []
+    for acct in account_list {
+        let acc_u = acc_usage.lookup(acct) ?? 0
+        let acc_l = acc_limits.lookup(acct) ?? 0
+        let limit_opt: Option<i64> = .None
+        let avail_opt: Option<i64> = .None
+        let run_opt: Option<i64> = .None
+        let eff_opt: Option<i64> = .None
+
+        if !req.use_sreport {
+            limit_opt = .Some(mins_to_hrs(acc_l))
+            if acc_l != 0 {
+                avail_opt = .Some(mins_to_hrs(acc_l - acc_u))
+            }
+            if req.show_committed {
+                let rmins = acc_running.lookup(acct) ?? 0
+                run_opt = .Some(mins_to_hrs(rmins))
+                if acc_l != 0 {
+                    eff_opt = .Some(mins_to_hrs(acc_l - acc_u - rmins))
+                }
+            }
+        }
+
+        let users: Vec<BalanceUser> = []
+        let inner = user_usage.get_view(acct)
+        if !multiple_users {
+            let u_usage: i64 = match inner {
+                .Some(m) => m.lookup(req.this_user) ?? 0,
+                .None => 0,
+            }
+            users.push(BalanceUser {
+                user: req.this_user.clone(),
+                usage: mins_to_hrs(u_usage),
+                current: true,
+            })
+        } else {
+            let unames: Vec<str> = []
+            match inner {
+                .Some(m) => {
+                    m.for_each { u, _v => unames.push(u.clone()) }
+                }
+                .None => {}
+            }
+            unames.sort()
+            for u in unames {
+                let u_usage: i64 = match inner {
+                    .Some(m) => m.lookup(u) ?? 0,
+                    .None => 0,
+                }
+                let is_cur = !req.this_user.is_empty() && u == req.this_user
+                users.push(BalanceUser {
+                    user: u.clone(),
+                    usage: mins_to_hrs(u_usage),
+                    current: is_cur,
+                })
+            }
+        }
+
+        accounts.push(BalanceAccount {
+            account: acct.clone(),
+            usage: mins_to_hrs(acc_u),
+            limit: limit_opt,
+            available: avail_opt,
+            running: run_opt,
+            effective_available: eff_opt,
+            users: move users,
+        })
+    }
+
+    BalanceReport {
+        cluster: req.cluster.clone(),
+        tres: req.tres.raw.clone(),
+        unit: "hours",
+        historical: req.use_sreport,
+        start_date: req.sreport_start.clone(),
+        end_date: req.sreport_end.clone(),
+        accounts: move accounts,
+        raw: false,
+        raw_account: "",
+        raw_available: .None,
+        show_committed: req.show_committed,
+        multiple_users: multiple_users,
+        multiple_accs: multiple_accs,
+        current_user: req.this_user.clone(),
+    }
+}
+
+pub fn raw_balance(cluster_in: str, account: str, tres: str) -> RawBalanceResult needs { Slurm } fails { BankError } {
+    let t = parse_tres(tres)?
+    validate_strict_identifier(account, "account name")?
+    let cluster = cluster_in.clone()
+    if !cluster.is_empty() {
+        validate_strict_identifier(cluster, "cluster name")?
+    } else {
+        let c = cluster_local() catch {
+            BankError { .. } => fail bank_err("Unable to determine local cluster name via scontrol. Exiting..")
+        }
+        validate_strict_identifier(c, "cluster name")?
+        cluster = c
+    }
+
+    let account_name = ascii_upper(account)
+    let acc_limits = load_statement_limits(cluster, t)?
+    let limit = match acc_limits.lookup(account_name) {
+        .Some(v) => v,
+        .None => fail bank_err("account '$account_name' doesn't exist. Exiting.."),
+    }
+
+    let req = StatementReq {
+        cluster: cluster.clone(),
+        tres: t.clone(),
+        account_name: account_name.clone(),
+        this_user: "",
+        show_all_users: false,
+        show_all_accs: false,
+        show_unformatted: true,
+        show_committed: false,
+        use_sreport: false,
+        sreport_start: "",
+        sreport_end: "",
+    }
+    let dummy_users: Map<str, Map<str, i64>> = Map.new()
+    let loaded = load_statement_usage(req, [account_name.clone()], true, false, acc_limits, mut dummy_users)?
+    let usage = match loaded.acc_usage.lookup(account_name) {
+        .Some(v) => v,
+        .None => fail bank_err("invalid account string '$account_name'"),
+    }
+    let avail: Option<i64> = if limit != 0 {
+        .Some(mins_to_hrs(limit - usage))
+    } else {
+        .None
+    }
+    RawBalanceResult {
+        cluster: move cluster,
+        account: move account_name,
+        tres: t.raw,
+        unit: "hours",
+        available: avail,
+    }
+}
+
+pub fn balance_statement(opts: StatementOptions) -> BalanceReport needs { Slurm, HostInfo, std.sys.Clock } fails { BankError } {
+    let req = normalize_statement_request(opts)?
+    if req.show_unformatted && !req.account_name.is_empty() {
+        let raw = raw_balance(req.cluster, req.account_name, req.tres.raw)?
+        return BalanceReport {
+            cluster: raw.cluster,
+            tres: raw.tres,
+            unit: raw.unit,
+            historical: false,
+            start_date: "",
+            end_date: "",
+            accounts: [],
+            raw: true,
+            raw_account: raw.account,
+            raw_available: raw.available,
+            show_committed: false,
+            multiple_users: false,
+            multiple_accs: false,
+            current_user: "",
+        }
+    }
+
+    let acc_limits = load_statement_limits(req.cluster, req.tres)?
+    let user_usage: Map<str, Map<str, i64>> = Map.new()
+    let target_accts: Vec<str> = []
+    let this_user_only = false
+    let multiple_users = false
+    let multiple_accs = false
+    let include_root = false
+
+    if req.show_all_users && !req.account_name.is_empty() {
+        if !acc_limits.contains(req.account_name) {
+            fail bank_err("account '${req.account_name}' doesn't exist. Exiting..")
+        }
+        let lu = load_statement_users(req, req.account_name, "", false)?
+        user_usage = lu.user_usage
+        target_accts = [req.account_name.clone()]
+        multiple_users = true
+    } else if !req.show_all_users && !req.account_name.is_empty() {
+        if !acc_limits.contains(req.account_name) {
+            fail bank_err("account '${req.account_name}' doesn't exist. Exiting..")
+        }
+        let lu = load_statement_users(req, req.account_name, req.this_user, true)?
+        if lu.my_accs.is_empty() {
+            fail bank_err("user '${req.this_user}' has no association with account '${req.account_name}'. Exiting..")
+        }
+        user_usage = lu.user_usage
+        target_accts = [req.account_name.clone()]
+        this_user_only = true
+    } else if req.show_all_users && req.show_all_accs {
+        let lu = load_statement_users(req, "", "", false)?
+        user_usage = lu.user_usage
+        acc_limits.for_each { k, _v => target_accts.push(k.clone()) }
+        target_accts.sort()
+        multiple_users = true
+        multiple_accs = true
+        include_root = true
+    } else if req.show_all_users {
+        let lu = load_statement_users(req, "", "", true)?
+        user_usage = lu.user_usage
+        target_accts = lu.my_accs
+        target_accts.sort()
+        multiple_users = true
+        multiple_accs = true
+    } else {
+        let lu = load_statement_users(req, "", req.this_user, true)?
+        user_usage = lu.user_usage
+        target_accts = lu.my_accs
+        target_accts.sort()
+        this_user_only = true
+    }
+
+    let loaded = load_statement_usage(req, target_accts.view_of(), false, this_user_only, acc_limits, mut user_usage)?
+    build_balance_report(req, acc_limits, loaded.acc_usage, loaded.acc_running, user_usage, multiple_users, multiple_accs, include_root)
+}
+
+pub fn balance_request(req: BalanceCheckRequest) -> BalanceCheckResult needs { Slurm, HostInfo, DebugLog } fails { BankError } {
+    let t = parse_tres(req.tres)?
+    if req.requested_hours <= 0 {
+        fail bank_err("time must be greater than 0")
+    }
+    let cluster = req.cluster.clone()
+    if !cluster.is_empty() {
+        validate_identifier(cluster, "cluster")?
+    } else {
+        let c = cluster_local() catch {
+            BankError { .. } => fail bank_err("no cluster specified, and unable to determine local cluster")
+        }
+        if c.is_empty() {
+            fail bank_err("no cluster specified, and unable to determine local cluster")
+        }
+        cluster = c
+        DebugLog.log("using local cluster: $cluster")
+    }
+
+    let warnings: Vec<str> = []
+    let account = req.account.clone()
+    if account.is_empty() {
+        let def_acct = user_default_account(cluster, "") catch {
+            BankError { .. } => fail bank_err("no account specified, and no default account configured")
+        }
+        if def_acct.is_empty() {
+            fail bank_err("no account specified, and no default account configured")
+        }
+        account = def_acct
+        warnings.push("no account specified, using default: $account")
+    }
+
+    let raw = raw_balance(cluster, account, t.raw) catch {
+        e => fail bank_err("failed to retrieve balance for account '$account' on cluster '$cluster': ${e.msg}")
+    }
+    let initial = match raw.available {
+        .Some(v) => v,
+        .None => fail bank_err("invalid balance returned for account '$account' on cluster '$cluster': N/A"),
+    }
+    let post = initial - req.requested_hours
+    BalanceCheckResult {
+        cluster: move cluster,
+        account: move account,
+        tres: t.raw,
+        current_balance: initial,
+        requested_hours: req.requested_hours,
+        expected_balance: post,
+        sufficient: post >= 0,
+        warnings: move warnings,
+    }
+}

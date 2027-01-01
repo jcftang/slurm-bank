@@ -1,0 +1,74 @@
+fn parse_time_part(s: str, full: str) -> i64 fails { BankError } {
+    if !is_all_digits(s) {
+        fail bank_err("invalid time format: $full")
+    }
+    std.num.parse_i64(strip_leading_zeros(s)) catch {
+        std.Malformed { .. } => fail bank_err("invalid time format: $full")
+        std.Overflow { .. } => fail bank_err("invalid time format: $full")
+    }
+}
+
+fn mul_add_checked(acc: i64, v: i64, factor: i64, full: str) -> i64 fails { BankError } {
+    if v > (MAX_INT - acc) / factor {
+        fail bank_err("time value overflows safe range: $full")
+    }
+    acc + v * factor
+}
+
+/// Parses a Slurm time specification into exact seconds with i64 overflow protection.
+/// Formats: D-H:M:S, D-H:M, D-H, H:M:S, M:S, M.
+pub fn parse_slurm_time_to_seconds(s: str) -> i64 fails { BankError } {
+    let days: i64 = 0
+    let hours: i64 = 0
+    let mins: i64 = 0
+    let secs: i64 = 0
+
+    if s.contains("-") {
+        let dash_parts = s.split("-")
+        if dash_parts.len() != 2 {
+            fail bank_err("invalid time format: $s")
+        }
+        days = parse_time_part(dash_parts[0], s)?
+        let rest = dash_parts[1]
+        let col_parts = rest.split(":")
+        if col_parts.len() == 1 {
+            hours = parse_time_part(col_parts[0], s)?
+        } else if col_parts.len() == 2 {
+            hours = parse_time_part(col_parts[0], s)?
+            mins = parse_time_part(col_parts[1], s)?
+        } else if col_parts.len() == 3 {
+            hours = parse_time_part(col_parts[0], s)?
+            mins = parse_time_part(col_parts[1], s)?
+            secs = parse_time_part(col_parts[2], s)?
+        } else {
+            fail bank_err("invalid time format: $s")
+        }
+    } else {
+        let col_parts = s.split(":")
+        if col_parts.len() == 1 {
+            mins = parse_time_part(col_parts[0], s)?
+        } else if col_parts.len() == 2 {
+            mins = parse_time_part(col_parts[0], s)?
+            secs = parse_time_part(col_parts[1], s)?
+        } else if col_parts.len() == 3 {
+            hours = parse_time_part(col_parts[0], s)?
+            mins = parse_time_part(col_parts[1], s)?
+            secs = parse_time_part(col_parts[2], s)?
+        } else {
+            fail bank_err("invalid time format: $s")
+        }
+    }
+
+    let total: i64 = 0
+    total = mul_add_checked(total, days, 86400, s)?
+    total = mul_add_checked(total, hours, 3600, s)?
+    total = mul_add_checked(total, mins, 60, s)?
+    total = mul_add_checked(total, secs, 1, s)?
+    total
+}
+
+/// Parses a Slurm time specification into rounded whole hours (minimum 1 hour).
+pub fn parse_slurm_time_to_hours(s: str) -> i64 fails { BankError } {
+    let total_secs = parse_slurm_time_to_seconds(s)?
+    round_secs_to_hours(total_secs, "time value overflows safe range: $s")?
+}

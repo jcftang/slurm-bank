@@ -1,0 +1,258 @@
+pub struct SbatchDirectives {
+    pub walltime: str,
+    pub tasks: str,
+    pub cpus: str,
+    pub nodes: str,
+    pub account: str,
+    pub partition: str,
+    pub gpus: i64,
+    pub gpus_scope: str,
+}
+
+pub fn empty_sbatch_directives() -> SbatchDirectives {
+    SbatchDirectives {
+        walltime: "",
+        tasks: "",
+        cpus: "",
+        nodes: "",
+        account: "",
+        partition: "",
+        gpus: 0,
+        gpus_scope: "",
+    }
+}
+
+pub fn parse_sbatch_file(path: str) -> SbatchDirectives needs { std.sys.Fs } fails { BankError } {
+    let st = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { .. } => fail bank_err("no such file: $path")
+    }
+    if st.kind is .Dir {
+        fail bank_err("no such file: $path")
+    }
+    let content = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail bank_err("unable to read: $path")
+        std.Malformed { .. } => fail bank_err("unable to read: $path")
+    }
+    parse_sbatch_str(content)
+}
+
+/// Quote-aware inline comment stripper: stops at the first '#' outside single/double quotes.
+fn strip_inline_comment(line: str) -> str {
+    let in_quote: u8 = 0
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if in_quote == 0 {
+            if b == '"' || b == '\'' {
+                in_quote = b
+            } else if b == '#' {
+                return line[0..i].clone()
+            }
+        } else if b == in_quote {
+            in_quote = 0
+        }
+    }
+    line.clone()
+}
+
+/// Quote-aware token splitter so values like --comment="foo -N 4" stay as one token.
+fn split_sbatch_tokens(line: str) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') {
+            i += 1
+        }
+        if i >= n {
+            break
+        }
+        let buf = std.bytes.Bytes.new()
+        let in_quote: u8 = 0
+        while i < n {
+            let b = line.byte(i)
+            if in_quote == 0 {
+                if b == ' ' || b == '\t' {
+                    break
+                }
+                if b == '"' || b == '\'' {
+                    in_quote = b
+                } else {
+                    buf.push_byte(b)
+                }
+            } else if b == in_quote {
+                in_quote = 0
+            } else {
+                buf.push_byte(b)
+            }
+            i += 1
+        }
+        let tok = buf.to_str() ?? ""
+        tokens.push(move tok)
+    }
+    tokens
+}
+
+fn is_known_long_sbatch_flag(flag: str) -> bool {
+    flag == "time" || flag == "ntasks" || flag == "cpus-per-task" ||
+    flag == "nodes" || flag == "account" || flag == "partition" ||
+    flag == "gres" || flag == "gpus" || flag == "gpus-per-node" ||
+    flag == "gpus-per-task"
+}
+
+fn is_known_short_sbatch_flag(b: u8) -> bool {
+    b == 't' || b == 'n' || b == 'c' || b == 'N' || b == 'A' || b == 'p' || b == 'G'
+}
+
+pub fn parse_sbatch_gpu_count(flag: str, spec: str) -> i64 {
+    let trimmed = spec.trim()
+    if trimmed.is_empty() {
+        return 0
+    }
+    let total: i64 = 0
+    let items = trimmed.split(",")
+    if flag == "gres" {
+        for raw_item in items {
+            let item = raw_item.trim()
+            let parts = item.split(":")
+            if parts.is_empty() || !eq_ignore_ascii_case(parts[0], "gpu") {
+                continue
+            }
+            if parts.len() == 1 {
+                total += 1
+                continue
+            }
+            let last = parts[parts.len() - 1]
+            let n = std.num.parse_i64(last) ?? 0
+            if n > 0 {
+                total += n
+            } else if parts.len() == 2 && !parts[1].is_empty() {
+                total += 1
+            }
+        }
+        return total
+    }
+    for raw_item in items {
+        let item = raw_item.trim()
+        if item.is_empty() {
+            continue
+        }
+        let parts = item.split(":")
+        let last = parts[parts.len() - 1]
+        let n = std.num.parse_i64(last) ?? 0
+        if n > 0 {
+            total += n
+        }
+    }
+    total
+}
+
+fn apply_sbatch_long(flag: str, arg: str, mut d: SbatchDirectives) {
+    if flag == "time" {
+        d.walltime = arg.clone()
+    } else if flag == "ntasks" {
+        d.tasks = arg.clone()
+    } else if flag == "cpus-per-task" {
+        d.cpus = arg.clone()
+    } else if flag == "nodes" {
+        d.nodes = arg.clone()
+    } else if flag == "account" {
+        d.account = arg.clone()
+    } else if flag == "partition" {
+        d.partition = arg.clone()
+    } else if flag == "gres" {
+        let g = parse_sbatch_gpu_count("gres", arg)
+        if g > 0 {
+            d.gpus = g
+            d.gpus_scope = "node"
+        }
+    } else if flag == "gpus" {
+        let g = parse_sbatch_gpu_count("gpus", arg)
+        if g > 0 {
+            d.gpus = g
+            d.gpus_scope = "total"
+        }
+    } else if flag == "gpus-per-node" {
+        let g = parse_sbatch_gpu_count("gpus", arg)
+        if g > 0 {
+            d.gpus = g
+            d.gpus_scope = "node"
+        }
+    } else if flag == "gpus-per-task" {
+        let g = parse_sbatch_gpu_count("gpus", arg)
+        if g > 0 {
+            d.gpus = g
+            d.gpus_scope = "task"
+        }
+    }
+}
+
+fn apply_sbatch_short(ch: u8, arg: str, mut d: SbatchDirectives) {
+    if ch == 't' {
+        d.walltime = arg.clone()
+    } else if ch == 'n' {
+        d.tasks = arg.clone()
+    } else if ch == 'c' {
+        d.cpus = arg.clone()
+    } else if ch == 'N' {
+        d.nodes = arg.clone()
+    } else if ch == 'A' {
+        d.account = arg.clone()
+    } else if ch == 'p' {
+        d.partition = arg.clone()
+    } else if ch == 'G' {
+        let g = parse_sbatch_gpu_count("gpus", arg)
+        if g > 0 {
+            d.gpus = g
+            d.gpus_scope = "total"
+        }
+    }
+}
+
+pub fn parse_sbatch_str(content: str) -> SbatchDirectives {
+    let d = empty_sbatch_directives()
+    let lines = content.lines()
+    for raw_line in lines {
+        let line = trim_cr(raw_line)
+        if line.starts_with("#SBATCH") && line.len() > 7 && (line.byte(7) == ' ' || line.byte(7) == '\t') {
+            let after_prefix = line[7..line.len()].clone()
+            let stripped = strip_inline_comment(after_prefix)
+            let rest = stripped.trim()
+            let tokens = split_sbatch_tokens(rest)
+            let i: u64 = 0
+            while i < tokens.len() {
+                let tok = tokens[i]
+                if tok.starts_with("--") {
+                    let body = tok[2..tok.len()]
+                    match cut_first(body, "=") {
+                        .Some((flag, arg)) => apply_sbatch_long(flag, arg, mut d),
+                        .None => {
+                            if is_known_long_sbatch_flag(body) && i + 1 < tokens.len() {
+                                i += 1
+                                apply_sbatch_long(body, tokens[i], mut d)
+                            }
+                        }
+                    }
+                } else if tok.starts_with("-") && tok.len() >= 2 {
+                    let ch = tok.byte(1)
+                    if is_known_short_sbatch_flag(ch) {
+                        if tok.len() > 2 {
+                            let val = tok[2..tok.len()].clone()
+                            apply_sbatch_short(ch, val, mut d)
+                        } else if i + 1 < tokens.len() {
+                            i += 1
+                            apply_sbatch_short(ch, tokens[i], mut d)
+                        }
+                    }
+                }
+                i += 1
+            }
+            continue
+        }
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        break
+    }
+    d
+}

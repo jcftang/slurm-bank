@@ -1,0 +1,309 @@
+pub struct EstimateRequest {
+    pub cluster: str,
+    pub nodes: i64,
+    pub tasks: i64,
+    pub cpus_per_task: i64,
+    pub hours: i64,
+}
+
+pub struct EstimateResult {
+    pub hours: i64,
+    pub warning: str,
+}
+
+pub struct ScriptEstimate {
+    pub directives: SbatchDirectives,
+    pub hours: i64,
+    pub warnings: Vec<str>,
+}
+
+pub fn estimate_cpu_hours(req: EstimateRequest) -> EstimateResult needs { Slurm } fails { BankError } {
+    if req.tasks < 0 {
+        fail bank_err("ntasks must be greater than 0")
+    }
+    if req.nodes < 0 {
+        fail bank_err("nodes must be greater than 0")
+    }
+    if req.cpus_per_task < 0 {
+        fail bank_err("cores must be greater than 0")
+    }
+    if req.nodes <= 0 && req.tasks <= 0 {
+        fail bank_err("Please specify either --nodes or --ntasks")
+    }
+    if req.nodes > 0 && req.tasks > 0 {
+        fail bank_err("Cannot specify both --nodes and --ntasks")
+    }
+    if req.hours <= 0 {
+        fail bank_err("time must be greater than 0")
+    }
+
+    if req.tasks > 0 {
+        let total = req.tasks
+        if req.cpus_per_task > 0 {
+            total = safe_mul(total, req.cpus_per_task)?
+        }
+        let res = safe_mul(total, req.hours)?
+        return EstimateResult { hours: res, warning: "" }
+    }
+
+    let cores = req.cpus_per_task
+    let warn = ""
+    if cores <= 0 {
+        let discovered = cluster_cpu_per_node(req.cluster, false) catch {
+            e => fail bank_err("failed to determine cores per node: ${e.msg}")
+        }
+        cores = discovered
+        warn = "no cores-per-node specified - estimating $cores"
+    }
+    let total = safe_mul(req.nodes, cores)?
+    let res = safe_mul(total, req.hours)?
+    EstimateResult { hours: res, warning: move warn }
+}
+
+pub fn estimate_script(script_path: str, cluster: str, tres: str) -> ScriptEstimate needs { std.sys.Fs, Slurm } fails { BankError } {
+    let _ = parse_tres(tres)?
+    let d = parse_sbatch_file(script_path)?
+    estimate_parsed_script(d, cluster, tres)?
+}
+
+fn estimate_script_cpu(d: SbatchDirectives, cluster: str, wall_hours: i64) -> EstimateResult needs { Slurm } fails { BankError } {
+    if d.tasks.is_empty() && d.nodes.is_empty() {
+        fail bank_err("at least one of tasks (-n) or nodes (-N) must be set in the script")
+    }
+    let tasks: i64 = 0
+    let nodes: i64 = 0
+    let cpus: i64 = 0
+    if !d.tasks.is_empty() {
+        tasks = std.num.parse_i64(d.tasks) catch {
+            std.Malformed { .. } => fail bank_err("failed to estimate cpu hours")
+            std.Overflow { .. } => fail bank_err("failed to estimate cpu hours")
+        }
+    }
+    if !d.nodes.is_empty() {
+        nodes = std.num.parse_i64(d.nodes) catch {
+            std.Malformed { .. } => fail bank_err("failed to estimate cpu hours")
+            std.Overflow { .. } => fail bank_err("failed to estimate cpu hours")
+        }
+    }
+    if !d.cpus.is_empty() {
+        cpus = std.num.parse_i64(d.cpus) catch {
+            std.Malformed { .. } => fail bank_err("failed to estimate cpu hours")
+            std.Overflow { .. } => fail bank_err("failed to estimate cpu hours")
+        }
+    }
+    if !d.tasks.is_empty() {
+        nodes = 0
+    }
+    estimate_cpu_hours(EstimateRequest {
+        cluster: cluster.clone(),
+        nodes: nodes,
+        tasks: tasks,
+        cpus_per_task: cpus,
+        hours: wall_hours,
+    })?
+}
+
+pub fn effective_script_gpus(d: SbatchDirectives) -> i64 fails { BankError } {
+    if d.gpus <= 0 {
+        return 0
+    }
+    if d.gpus_scope == "node" {
+        if !d.nodes.is_empty() {
+            let nodes = std.num.parse_i64(d.nodes) catch {
+                std.Malformed { .. } => fail bank_err("invalid nodes '${d.nodes}' in script")
+                std.Overflow { .. } => fail bank_err("invalid nodes '${d.nodes}' in script")
+            }
+            if nodes <= 0 {
+                fail bank_err("invalid nodes '${d.nodes}' in script")
+            }
+            return safe_mul(d.gpus, nodes)?
+        }
+        return d.gpus
+    }
+    if d.gpus_scope == "task" {
+        if !d.tasks.is_empty() {
+            let tasks = std.num.parse_i64(d.tasks) catch {
+                std.Malformed { .. } => fail bank_err("invalid ntasks '${d.tasks}' in script")
+                std.Overflow { .. } => fail bank_err("invalid ntasks '${d.tasks}' in script")
+            }
+            if tasks <= 0 {
+                fail bank_err("invalid ntasks '${d.tasks}' in script")
+            }
+            return safe_mul(d.gpus, tasks)?
+        }
+        return d.gpus
+    }
+    d.gpus
+}
+
+fn ceil_positive_f64(x: f64) -> i64 fails { BankError } {
+    if x <= 0.0 {
+        return 1
+    }
+    if x >= 9223372036854775807.0 {
+        fail bank_err("estimated billing hours overflow safe integer range")
+    }
+    let truncated = x.to_i64()
+    if truncated.to_f64() < x {
+        if truncated >= MAX_INT {
+            fail bank_err("estimated billing hours overflow safe integer range")
+        }
+        return truncated + 1
+    }
+    if truncated <= 0 {
+        return 1
+    }
+    truncated
+}
+
+fn estimate_script_billing(d: SbatchDirectives, cluster: str, wall_hours: i64) -> ScriptEstimate needs { Slurm } fails { BankError } {
+    let rows = cluster_billing_weights(cluster, d.partition)?
+    let chosen_idx: Option<u64> = .None
+    for i in 0..rows.len() {
+        if !d.partition.is_empty() && eq_ignore_ascii_case(rows[i].partition, d.partition) {
+            chosen_idx = .Some(i)
+            break
+        }
+        if d.partition.is_empty() && rows[i].is_default {
+            chosen_idx = .Some(i)
+            break
+        }
+    }
+    if chosen_idx.is_none() && !rows.is_empty() {
+        chosen_idx = .Some(0)
+    }
+    let idx = match chosen_idx {
+        .Some(i) => i,
+        .None => fail bank_err("no TRESBillingWeights configured on partition/cluster"),
+    }
+    let chosen_spec = rows[idx].tres_billing_weights.clone()
+    if chosen_spec.is_empty() {
+        fail bank_err("no TRESBillingWeights configured on partition/cluster")
+    }
+    let weights = if rows[idx].weights.is_empty() {
+        parse_billing_weights(chosen_spec)
+    } else {
+        rows[idx].weights.clone()
+    }
+
+    let total: f64 = 0.0
+    let warnings: Vec<str> = []
+    let cpu_w = weights.lookup("cpu") ?? 0.0
+    if cpu_w > 0.0 && (!d.tasks.is_empty() || !d.nodes.is_empty()) {
+        let cpu_res = estimate_script_cpu(d, cluster, wall_hours)?
+        if !cpu_res.warning.is_empty() {
+            warnings.push(cpu_res.warning)
+        }
+        total += cpu_w * cpu_res.hours.to_f64()
+    }
+    let gpu_w = weights.lookup("gres/gpu") ?? 0.0
+    if gpu_w == 0.0 {
+        weights.for_each { k, v =>
+            if k.starts_with("gres/gpu:") && v > gpu_w {
+                gpu_w = v
+            }
+        }
+    }
+    if gpu_w > 0.0 && d.gpus > 0 {
+        let total_gpus = effective_script_gpus(d)?
+        let gpu_hrs = safe_mul(total_gpus, wall_hours)?
+        total += gpu_w * gpu_hrs.to_f64()
+    }
+    if total <= 0.0 {
+        fail bank_err("unable to estimate billing hours from script directives and weights '$chosen_spec'")
+    }
+    let est = ceil_positive_f64(total)?
+    ScriptEstimate { directives: d.clone(), hours: est, warnings: move warnings }
+}
+
+pub fn estimate_parsed_script(d: SbatchDirectives, cluster: str, tres: str) -> ScriptEstimate needs { Slurm } fails { BankError } {
+    let t = parse_tres(tres)?
+    if d.walltime.is_empty() {
+        fail bank_err("no time parameter set in the script")
+    }
+    let wall_hours = parse_slurm_time_to_hours(d.walltime) catch {
+        BankError { .. } => fail bank_err("failed to calculate walltime from '${d.walltime}'")
+    }
+    if tres_is_gpu(t) {
+        if d.gpus <= 0 {
+            fail bank_err("no GPU directive (--gres=gpu:N, --gpus=N, --gpus-per-node=N, --gpus-per-task=N, or -G N) set in the script")
+        }
+        let total_gpus = effective_script_gpus(d)?
+        let gpu_hours = safe_mul(total_gpus, wall_hours)?
+        return ScriptEstimate { directives: d.clone(), hours: gpu_hours, warnings: [] }
+    }
+    if t.raw == "billing" {
+        return estimate_script_billing(d, cluster, wall_hours)?
+    }
+    if !tres_is_cpu(t) {
+        fail bank_err("script estimation is only supported for 'cpu', 'gres/gpu[:<model>]', or 'billing' (got '${t.raw}')")
+    }
+    let res = estimate_script_cpu(d, cluster, wall_hours)?
+    let warnings: Vec<str> = []
+    if !res.warning.is_empty() {
+        warnings.push(res.warning)
+    }
+    ScriptEstimate { directives: d.clone(), hours: res.hours, warnings: move warnings }
+}
+
+pub fn balance_check_parsed_script(
+    d: SbatchDirectives,
+    cluster_in: str,
+    tres: str,
+) -> BalanceCheckResult needs { Slurm, HostInfo, DebugLog } fails { BankError } {
+    let cluster = cluster_in.clone()
+    if cluster.is_empty() {
+        let c = cluster_local() catch {
+            BankError { .. } => fail bank_err("no cluster specified, and unable to determine local cluster")
+        }
+        if c.is_empty() {
+            fail bank_err("no cluster specified, and unable to determine local cluster")
+        }
+        cluster = c
+    }
+    let est = estimate_parsed_script(d, cluster, tres)?
+    let acc = est.directives.account.clone()
+    let warnings: Vec<str> = est.warnings
+    if acc.is_empty() {
+        let def_acct = user_default_account(cluster, "") catch {
+            BankError { .. } => fail bank_err("no account specified in the script, and no default account configured")
+        }
+        if def_acct.is_empty() {
+            fail bank_err("no account specified in the script, and no default account configured")
+        }
+        acc = def_acct
+        warnings.push("no account specified in the script, using default: $acc")
+    }
+    let res = balance_request(BalanceCheckRequest {
+        cluster: move cluster,
+        account: move acc,
+        tres: tres.clone(),
+        requested_hours: est.hours,
+    })?
+    let all_warnings = warnings
+    for w in res.warnings {
+        all_warnings.push(w.clone())
+    }
+    BalanceCheckResult {
+        cluster: res.cluster,
+        account: res.account,
+        tres: res.tres,
+        current_balance: res.current_balance,
+        requested_hours: res.requested_hours,
+        expected_balance: res.expected_balance,
+        sufficient: res.sufficient,
+        warnings: move all_warnings,
+    }
+}
+
+pub fn balance_check_script(
+    script_path: str,
+    cluster: str,
+    tres: str,
+) -> BalanceCheckResult needs { std.sys.Fs, Slurm, HostInfo, DebugLog } fails { BankError } {
+    if script_path.is_empty() {
+        fail bank_err("must specify job script name")
+    }
+    let d = parse_sbatch_file(script_path)?
+    balance_check_parsed_script(d, cluster, tres)?
+}

@@ -3,9 +3,11 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 release_version=$(cat VERSION)
 version=$(sed 's/^slurm-bank-//' VERSION)
-go_version=$(sed -n 's/^var Version = "\(.*\)"$/\1/p' internal/cli/cli.go)
+cli_version=$(awk '/pub fn version\(\)/{getline; gsub(/^[[:space:]]*"|"[[:space:]]*$/, ""); print; exit}' sbank/cli.blood)
+pkg_version=$(sed -n 's/^    version: "\(.*\)",$/\1/p' package.blood)
 rpm_version=$(awk '/^Version:/ { print $2 }' slurm-bank.spec)
-test "$version" = "$go_version"
+test "$version" = "$cli_version"
+test "$version" = "$pkg_version"
 test "$version" = "$rpm_version"
 if tag=$(git describe --exact-match --tags --match 'slurm-bank-*' HEAD 2>/dev/null); then
     test "$tag" = "$release_version"
@@ -22,6 +24,7 @@ archive=$(mktemp -d)
 trap 'rm -rf "$archive"' EXIT
 tar -xzf "artifacts/slurm-bank-$version.tar.gz" -C "$archive"
 test -f "$archive/slurm-bank-$version/slurm-bank.spec"
-test -f "$archive/slurm-bank-$version/go.mod"
-test -f "$archive/slurm-bank-$version/cmd/sbank/main.go"
+test -f "$archive/slurm-bank-$version/package.blood"
+test -f "$archive/slurm-bank-$version/sbank/main.blood"
+test -f "$archive/slurm-bank-$version/c/posix_helpers.c"
 make -C "$archive/slurm-bank-$version" build

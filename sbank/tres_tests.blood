@@ -1,0 +1,67 @@
+test "tres_labels_and_headers" {
+    let cpu = parse_tres("")?
+    assert tres_is_cpu(cpu)
+    assert !tres_is_gpu(cpu)
+    assert tres_limit_key(cpu) == "CPU"
+    assert tres_unit_prefix(cpu) == "CPU"
+    let (cs, cl) = tres_statement_header(cpu)
+    assert cs == "CPU hrs" && cl == "CPU Hours"
+
+    let gpu = parse_tres("gres/gpu")?
+    assert tres_is_gpu(gpu)
+    assert tres_limit_key(gpu) == "gres/gpu"
+    assert tres_unit_prefix(gpu) == "GPU"
+    assert tres_hour_label(gpu) == "GPU-hour"
+    let (gs, gl) = tres_statement_header(gpu)
+    assert gs == "GPU hrs" && gl == "GPU Hours"
+
+    let a100 = parse_tres("gres/gpu:a100")?
+    assert tres_is_gpu(a100)
+    let (as_, al) = tres_statement_header(a100)
+    assert as_ == "gres/gpu:a100 hrs" && al == "gres/gpu:a100 Hours"
+
+    let bill = parse_tres("billing")?
+    assert tres_unit_prefix(bill) == "billing"
+    assert tres_hour_label(bill) == "billing-hour"
+}
+
+test "parse_limit_field_sentinels" {
+    let l1 = parse_limit_field("", "CPU limit")?
+    assert !l1.set && l1.mins == 0
+    let l2 = parse_limit_field(" -1 ", "CPU limit")?
+    assert !l2.set && l2.mins == 0
+    let l3 = parse_limit_field("08", "CPU limit")?
+    assert l3.set && l3.mins == 8
+    let l4 = parse_limit_field("0", "CPU limit")?
+    assert l4.set && l4.mins == 0
+    assert (try parse_limit_field("9223372036854775808", "CPU limit")).is_err()
+}
+
+test "parse_tres_map_and_duplicates" {
+    let m = parse_tres_map("cpu=4,gres/gpu=2,billing=12")?
+    assert tres_map_lookup(m, "cpu") == .Some("4")
+    assert tres_map_lookup(m, "gres/gpu") == .Some("2")
+    assert tres_map_lookup(m, "node").is_none()
+    assert m.order.len() == 3
+    assert m.order[0] == "cpu" && m.order[1] == "gres/gpu" && m.order[2] == "billing"
+
+    assert (try parse_tres_map("cpu=4,gres/gpu=1,gres/gpu=2")).is_err()
+    assert parse_alloc_tres("cpu=8,gres/gpu=2", parse_tres("gres/gpu")?)? == 2
+    assert (try parse_alloc_tres("cpu=8,gres/gpu=0", parse_tres("gres/gpu")?)).is_err()
+    assert (try parse_alloc_tres("cpu=8", parse_tres("gres/gpu")?)).is_err()
+}
+
+test "billing_weights_and_round_secs" {
+    let w = parse_billing_weights("CPU=1.0,GRES/gpu=4.0,bad,neg=-2.0")
+    assert (w.lookup("cpu") ?? 0.0) == 1.0
+    assert (w.lookup("gres/gpu") ?? 0.0) == 4.0
+    assert w.lookup("neg").is_none()
+
+    assert round_secs_to_hours(0, "ovf")? == 1
+    assert round_secs_to_hours(1799, "ovf")? == 1
+    assert round_secs_to_hours(1800, "ovf")? == 1
+    assert round_secs_to_hours(5399, "ovf")? == 1
+    assert round_secs_to_hours(5400, "ovf")? == 2
+    assert (try round_secs_to_hours(-1, "ovf")).is_err()
+    assert (try round_secs_to_hours(MAX_INT, "ovf")).is_err()
+}

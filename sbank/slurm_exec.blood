@@ -1,0 +1,1237 @@
+pub struct RunResult {
+    pub stdout: str,
+    pub stderr: str,
+    pub ok: bool,
+    pub exit_code: i32,
+    pub err_msg: str,
+}
+
+pub service CommandRunner {
+    fn run(name: str, args: [str]) -> RunResult
+    fn look_path(file: str) -> Option<str>
+}
+
+pub layer CommandRunner.Os(debug: bool): CommandRunner needs { std.sys.Process, std.sys.Env, std.sys.Stdio, Posix } {
+    let is_debug: bool = debug
+    fn run(name: str, args: [str]) -> RunResult {
+        if is_debug {
+            let arg_list: Vec<str> = []
+            for i in 0..args.len() {
+                arg_list.push(args[i].clone())
+            }
+            let joined = std.text.join(arg_list, " ")
+            std.sys.Stdio.eprintln("DEBUG: exec $name $joined")
+        }
+        let cmd = std.sys.command(name)
+        for i in 0..args.len() {
+            cmd.args.push(args[i].clone())
+        }
+        let out = std.sys.Process.run_status(cmd) catch {
+            std.sys.IoError { kind, path } => {
+                let msg = if kind is .NotFound {
+                    "executable file not found in PATH: $path"
+                } else {
+                    "failed to run $path"
+                }
+                return RunResult { stdout: "", stderr: "", ok: false, exit_code: -1, err_msg: msg }
+            }
+        }
+        let (ok, code, emsg): (bool, i32, str) = match out.status {
+            .Code { code } => {
+                if code == 0 {
+                    (true, 0, "")
+                } else {
+                    (false, code.to_i32(), "exit status $code")
+                }
+            }
+            .Signal { number } => (false, -1, "signal $number"),
+            .Unknown => (false, -1, "unknown exit status"),
+        }
+        RunResult {
+            stdout: out.stdout,
+            stderr: out.stderr,
+            ok: ok,
+            exit_code: code,
+            err_msg: emsg,
+        }
+    }
+
+    fn look_path(file: str) -> Option<str> {
+        look_path(file)
+    }
+}
+
+fn env_or(key: str, fallback: str) -> str needs { std.sys.Env } {
+    let v = std.sys.Env.var(key) ?? ""
+    if v.is_empty() {
+        return fallback.clone()
+    }
+    v
+}
+
+fn wrap_stderr(msg: str, stderr: str) -> BankError {
+    let s = stderr.trim()
+    if !s.is_empty() {
+        return bank_err("$msg: $s")
+    }
+    bank_err(msg)
+}
+
+fn wrap_stderr_err(msg: str, stderr: str, err_msg: str) -> BankError {
+    let s = stderr.trim()
+    if !s.is_empty() {
+        if !err_msg.is_empty() {
+            return bank_err("$msg: $s: $err_msg")
+        }
+        return bank_err("$msg: $s")
+    }
+    if !err_msg.is_empty() {
+        return bank_err("$msg: $err_msg")
+    }
+    bank_err(msg)
+}
+
+fn require_binary(bin: str, reason: str) needs { CommandRunner } fails { BankError } {
+    if CommandRunner.look_path(bin).is_none() {
+        if !reason.is_empty() {
+            fail bank_err("unable to find $bin; $reason")
+        }
+        fail bank_err("unable to find $bin. Is slurm installed?")
+    }
+}
+
+fn parse_csv_items(raw: str) -> Vec<str> {
+    let items: Vec<str> = []
+    let parts = raw.split(",")
+    for p in parts {
+        let s = p.trim()
+        if !s.is_empty() {
+            items.push(s.clone())
+        }
+    }
+    items
+}
+
+fn parse_show_config_kv(raw: str) -> (Map<str, str>, Map<str, str>) {
+    let last: Map<str, str> = Map.new()
+    let first: Map<str, str> = Map.new()
+    let lines = raw.lines()
+    for line in lines {
+        match cut_first(line, "=") {
+            .None => continue,
+            .Some((rk, rv)) => {
+                let key = ascii_lower(rk.trim())
+                let val = rv.trim().clone()
+                last.insert(key.clone(), val.clone())
+                if !first.contains(key) {
+                    first.insert(move key, move val)
+                }
+            }
+        }
+    }
+    (move last, move first)
+}
+
+fn append_policy_args(mut args: Vec<str>, p: PolicyFields) -> u64 {
+    let added: u64 = 0
+    if !p.parent.is_empty() { args.push("Parent=${p.parent}"); added += 1 }
+    if !p.org.is_empty() { args.push("Organization=${p.org}"); added += 1 }
+    if !p.description.is_empty() { args.push("Description=${p.description}"); added += 1 }
+    if !p.partition.is_empty() { args.push("partition=${p.partition}"); added += 1 }
+    if !p.default_account.is_empty() { args.push("DefaultAccount=${p.default_account}"); added += 1 }
+    if !p.admin_level.is_empty() { args.push("AdminLevel=${p.admin_level}"); added += 1 }
+    if !p.qos.is_empty() { args.push("QOS=${p.qos}"); added += 1 }
+    if !p.default_qos.is_empty() { args.push("DefaultQOS=${p.default_qos}"); added += 1 }
+    if !p.fairshare.is_empty() { args.push("Fairshare=${p.fairshare}"); added += 1 }
+    if !p.max_jobs.is_empty() { args.push("MaxJobs=${p.max_jobs}"); added += 1 }
+    if !p.max_submit_jobs.is_empty() { args.push("MaxSubmitJobs=${p.max_submit_jobs}"); added += 1 }
+    if !p.grp_tres.is_empty() { args.push("GrpTRES=${p.grp_tres}"); added += 1 }
+    if !p.max_tres_mins.is_empty() { args.push("MaxTRESMins=${p.max_tres_mins}"); added += 1 }
+    added
+}
+
+fn first_line(s: str) -> str {
+    match cut_first(s, "\n") {
+        .Some((head, _)) => trim_cr(head),
+        .None => trim_cr(s),
+    }
+}
+
+fn first_field(line: str) -> str {
+    match cut_first(line, "|") {
+        .Some((head, _)) => head,
+        .None => line.clone(),
+    }
+}
+
+fn split_whitespace_tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t' || s.byte(i) == '\r' || s.byte(i) == '\n') {
+            i += 1
+        }
+        if i >= n { break }
+        let start = i
+        while i < n && s.byte(i) != ' ' && s.byte(i) != '\t' && s.byte(i) != '\r' && s.byte(i) != '\n' {
+            i += 1
+        }
+        out.push(s[start..i].clone())
+    }
+    out
+}
+
+fn parse_sinfo_cluster_header(line: str) -> Option<str> {
+    if !line.starts_with("CLUSTER:") {
+        return .None
+    }
+    let rest = line[8..line.len()].trim()
+    let toks = split_whitespace_tokens(rest)
+    if toks.is_empty() {
+        return .None
+    }
+    .Some(toks[0].clone())
+}
+
+/// Parses sinfo -o %C line "<alloc>/<idle>/<other>/<total>" -> total.
+fn parse_sinfo_total_cores(line: str) -> Option<i64> {
+    let parts = line.split("/")
+    if parts.len() < 4 {
+        return .None
+    }
+    if !is_all_digits(parts[0]) || !is_all_digits(parts[1]) || !is_all_digits(parts[2]) {
+        return .None
+    }
+    let total_part = parts[3]
+    let end: u64 = 0
+    while end < total_part.len() && is_ascii_digit(total_part.byte(end)) {
+        end += 1
+    }
+    if end == 0 {
+        return .None
+    }
+    let num_str = total_part[0..end].clone()
+    let n = std.num.parse_i64(strip_leading_zeros(num_str)) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if n <= 0 {
+        return .None
+    }
+    .Some(n)
+}
+
+fn extract_tres_key(list: str, key: str) -> Option<str> fails { BankError } {
+    let m = parse_tres_map(list)?
+    tres_map_lookup(m, key)
+}
+
+fn sacct_cluster_args(cluster: str) -> Vec<str> {
+    let args: Vec<str> = []
+    if !cluster.is_empty() {
+        args.push("-M")
+        args.push(cluster.clone())
+    }
+    args
+}
+
+fn sacctmgr_bin() -> str needs { std.sys.Env } { env_or("SACCTMGR_BIN", "sacctmgr") }
+fn sshare_bin() -> str needs { std.sys.Env } { env_or("SSHARE_BIN", "sshare") }
+fn scontrol_bin() -> str needs { std.sys.Env } { env_or("SCONTROL_BIN", "scontrol") }
+fn sinfo_bin() -> str needs { std.sys.Env } { env_or("SINFO_BIN", "sinfo") }
+fn sreport_bin() -> str needs { std.sys.Env } { env_or("SREPORT_BIN", "sreport") }
+fn sacct_bin() -> str needs { std.sys.Env } { env_or("SACCT_BIN", "sacct") }
+fn sbatch_bin() -> str needs { std.sys.Env } { env_or("SBATCH_BIN", "sbatch") }
+
+pub layer Slurm.Exec: Slurm needs { CommandRunner, std.sys.Env } {
+    fn local_cluster() -> str fails { BankError } {
+        let res = CommandRunner.run(scontrol_bin(), ["show", "config"])
+        if !res.ok {
+            fail wrap_stderr_err("Unable to run scontrol", res.stderr, res.err_msg)
+        }
+        let (last, _) = parse_show_config_kv(res.stdout)
+        let raw_name = last.lookup("clustername") ?? ""
+        let fields = split_whitespace_tokens(raw_name)
+        if fields.is_empty() {
+            fail bank_err("unable to determine local cluster")
+        }
+        fields[0].clone()
+    }
+
+    fn cluster_config(cluster: str) -> SlurmConfig fails { BankError } {
+        let bin = scontrol_bin()
+        require_binary(bin, "scontrol is required to verify TRES accounting enforcement")?
+        let res = CommandRunner.run(bin, ["-M", cluster.clone(), "show", "config"])
+        if !res.ok {
+            fail wrap_stderr("unable to read slurm.conf state from cluster $cluster", res.stderr)
+        }
+        let (_, first) = parse_show_config_kv(res.stdout)
+        let cname = first.lookup("clustername") ?? ""
+        let ptype = ascii_lower(first.lookup("prioritytype") ?? "")
+        let atres = parse_csv_items(ascii_lower(first.lookup("accountingstoragetres") ?? ""))
+        let aenf = parse_csv_items(ascii_lower(first.lookup("accountingstorageenforce") ?? ""))
+        SlurmConfig {
+            cluster_name: move cname,
+            priority_type: move ptype,
+            accounting_storage_tres: move atres,
+            accounting_storage_enforce: move aenf,
+        }
+    }
+
+    fn list_clusters() -> Vec<str> fails { BankError } {
+        let res = CommandRunner.run(sacctmgr_bin(), ["-n", "list", "cluster", "format=cluster%30"])
+        if !res.ok {
+            fail wrap_stderr_err("Unable to run sacctmgr", res.stderr, res.err_msg)
+        }
+        let clusters: Vec<str> = []
+        let lines = res.stdout.lines()
+        for line in lines {
+            let c = line.trim()
+            if !c.is_empty() {
+                clusters.push(c.clone())
+            }
+        }
+        clusters
+    }
+
+    fn cluster_tres(cluster: str) -> str fails { BankError } {
+        let res = CommandRunner.run(sacctmgr_bin(), [
+            "-nP", "list", "cluster",
+            "Names=$cluster",
+            "Format=Cluster,TRES%1000",
+        ])
+        if !res.ok {
+            fail wrap_stderr("unable to read tracked TRES for cluster $cluster", res.stderr)
+        }
+        let non_empty: Vec<str> = []
+        let lines = res.stdout.lines()
+        for line in lines {
+            let t = trim_cr(line)
+            if !t.trim().is_empty() {
+                non_empty.push(move t)
+            }
+        }
+        if non_empty.len() != 1 {
+            fail bank_err("expected exactly one cluster record for $cluster; found ${non_empty.len()}")
+        }
+        match cut_first(non_empty[0], "|") {
+            .Some((_, rest)) => rest,
+            .None => "",
+        }
+    }
+
+    fn create_cluster(cluster: str) fails { BankError } {
+        let res = CommandRunner.run(sacctmgr_bin(), ["-i", "create", "cluster", cluster.clone()])
+        if !res.ok {
+            fail wrap_stderr_err("failed to create cluster $cluster", res.stderr, res.err_msg)
+        }
+    }
+
+    fn delete_cluster(cluster: str) fails { BankError } {
+        let res = CommandRunner.run(sacctmgr_bin(), ["-i", "delete", "cluster", cluster.clone()])
+        if !res.ok {
+            fail wrap_stderr_err("failed to delete cluster $cluster", res.stderr, res.err_msg)
+        }
+    }
+
+    fn node_cpu_range(cluster: str) -> (i64, i64) fails { BankError } {
+        let args: Vec<str> = ["-h", "--format", "%c %P"]
+        if !cluster.is_empty() {
+            // Preserve historical no-space -M<cluster> contract (t/functional.sh).
+            args.push("-M$cluster")
+        }
+        let res = CommandRunner.run(sinfo_bin(), args.view_of())
+        if !res.ok {
+            fail wrap_stderr("failed to query sinfo for CPUs per node", res.stderr)
+        }
+        let found = false
+        let min_c: i64 = 0
+        let max_c: i64 = 0
+        let lines = res.stdout.lines()
+        for raw_line in lines {
+            let line = raw_line.trim()
+            if line.is_empty() || line.starts_with("CLUSTER") {
+                continue
+            }
+            let fields = split_whitespace_tokens(line)
+            if fields.is_empty() {
+                continue
+            }
+            let raw = if fields[0].ends_with("+") {
+                fields[0][0..(fields[0].len() - 1)].clone()
+            } else {
+                fields[0].clone()
+            }
+            if !is_all_digits(raw) {
+                continue
+            }
+            let n = std.num.parse_i64(strip_leading_zeros(raw)) catch {
+                std.Malformed { .. } => continue
+                std.Overflow { .. } => continue
+            }
+            if !found {
+                min_c = n
+                max_c = n
+                found = true
+            } else {
+                if n < min_c { min_c = n }
+                if n > max_c { max_c = n }
+            }
+        }
+        if !found {
+            fail bank_err("unable to determine integer CPUs per node from sinfo output: ")
+        }
+        (min_c, max_c)
+    }
+
+    fn partition_cores(cluster: str, partition: str) -> Vec<ClusterCores> fails { BankError } {
+        let args: Vec<str> = ["-o", "%C", "-h"]
+        if !cluster.is_empty() {
+            args.push("-M")
+            args.push(cluster.clone())
+        }
+        if !partition.is_empty() {
+            args.push("-p")
+            args.push(partition.clone())
+        }
+        let res = CommandRunner.run(sinfo_bin(), args.view_of())
+        if !res.ok {
+            fail wrap_stderr_err("Unable to run sinfo", res.stderr, res.err_msg)
+        }
+        let rows: Vec<ClusterCores> = []
+        let cur_cluster = cluster.clone()
+        let lines = res.stdout.lines()
+        for raw_line in lines {
+            let line = trim_cr(raw_line)
+            if parse_sinfo_cluster_header(line) is .Some(cname) {
+                cur_cluster = cname
+                continue
+            }
+            if line.starts_with("CPUS") || line.trim().is_empty() {
+                continue
+            }
+            let n_cores = match parse_sinfo_total_cores(line) {
+                .Some(n) => n,
+                .None => fail bank_err("Unable to read the number of cores"),
+            }
+            rows.push(ClusterCores { cluster: cur_cluster.clone(), cores: n_cores })
+        }
+        rows
+    }
+
+    fn partition_billing_weights(cluster: str, partition: str) -> Vec<BillingWeight> fails { BankError } {
+        let args: Vec<str> = ["-M", cluster.clone(), "-o", "show", "partition"]
+        if !partition.is_empty() {
+            args.push(partition.clone())
+        }
+        let res = CommandRunner.run(scontrol_bin(), args.view_of())
+        if !res.ok {
+            fail wrap_stderr_err("failed to query partition billing weights on $cluster", res.stderr, res.err_msg)
+        }
+        let rows: Vec<BillingWeight> = []
+        let lines = res.stdout.lines()
+        for raw_line in lines {
+            let line = raw_line.trim()
+            if line.is_empty() || line.starts_with("CLUSTER:") {
+                continue
+            }
+            let part_name = ""
+            let is_def = false
+            let spec = ""
+            let weights: Map<str, f64> = Map.new()
+            let toks = split_whitespace_tokens(line)
+            for tok in toks {
+                match cut_first(tok, "=") {
+                    .None => continue,
+                    .Some((k, v)) => {
+                        if k == "PartitionName" {
+                            part_name = v
+                        } else if k == "Default" {
+                            is_def = eq_ignore_ascii_case(v, "YES")
+                        } else if k == "TRESBillingWeights" {
+                            spec = v.clone()
+                            weights = parse_billing_weights(v)
+                        }
+                    }
+                }
+            }
+            if !part_name.is_empty() {
+                rows.push(BillingWeight {
+                    cluster: cluster.clone(),
+                    partition: move part_name,
+                    is_default: is_def,
+                    spec: move spec,
+                    weights: move weights,
+                })
+            }
+        }
+        rows
+    }
+
+    fn account_record(cluster: str, account: str) -> SlurmAccount fails { BankError } {
+        let res = CommandRunner.run(sacctmgr_bin(), [
+            "-nP", "list", "associations",
+            "Clusters=$cluster",
+            "Accounts=$account",
+            "Format=Account,User,Partition,ParentName,ID,GrpCPUMins,GrpTRESMins%1000",
+            "WOPLimits",
+        ])
+        if !res.ok {
+            fail wrap_stderr("unable to read account $account on cluster $cluster", res.stderr)
+        }
+        let matched: Vec<str> = []
+        let lines = res.stdout.lines()
+        for raw_line in lines {
+            let line = trim_cr(raw_line)
+            if line.trim().is_empty() {
+                continue
+            }
+            let fields = line.split("|")
+            if fields.len() >= 7 && fields[1].is_empty() && fields[2].is_empty() {
+                matched.push(move line)
+            }
+        }
+        if matched.len() != 1 {
+            fail bank_err("expected exactly one account-level association for $account on $cluster; found ${matched.len()}")
+        }
+        let fields = matched[0].split("|")
+        if fields[0].is_empty() {
+            fail bank_err("unexpected empty account name in association record for $account on $cluster")
+        }
+        let assoc_id = parse_uint(fields[4], "account association ID")?
+        SlurmAccount {
+            name: fields[0].clone(),
+            parent_name: fields[3].clone(),
+            assoc_id: assoc_id,
+            cpu_limit_field: fields[5].clone(),
+            tres_limits_field: fields[6].clone(),
+        }
+    }
+
+    fn set_account_limits(cluster: str, account: str, updates: [LimitUpdate]) fails { BankError } {
+        if updates.is_empty() {
+            return
+        }
+        let set_args: Vec<str> = []
+        let tres_pairs: Vec<str> = []
+        for i in 0..updates.len() {
+            let u = updates[i]
+            if u.tres == "cpu" {
+                set_args.push("GrpCPUMins=${u.mins}")
+            } else {
+                tres_pairs.push("${u.tres}=${u.mins}")
+            }
+        }
+        if !tres_pairs.is_empty() {
+            set_args.push("GrpTRESMins=${std.text.join(tres_pairs, ",")}")
+        }
+        let args: Vec<str> = ["-i", "modify", "account", "account=$account", "set"]
+        for s in set_args {
+            args.push(s.clone())
+        }
+        args.push("where")
+        args.push("cluster=$cluster")
+        let res = CommandRunner.run(sacctmgr_bin(), args.view_of())
+        if !res.ok {
+            let label = if updates.len() == 1 {
+                if updates[0].tres == "cpu" {
+                    "CPU limit"
+                } else {
+                    "${updates[0].tres} limit"
+                }
+            } else {
+                "limit"
+            }
+            fail wrap_stderr("failed to update $label for account $account", res.stderr)
+        }
+    }
+
+    fn account_limits(cluster: str, tres: str) -> Map<str, str> fails { BankError } {
+        let limit_format = if tres != "cpu" {
+            "format=Account,User,GrpTRESMins%1000"
+        } else {
+            "format=Account,User,GrpCPUMins"
+        }
+        let res = CommandRunner.run(sacctmgr_bin(), [
+            "list", "association",
+            "cluster=$cluster",
+            limit_format,
+            "-p", "-n",
+        ])
+        if !res.ok {
+            fail wrap_stderr_err("Unable to run sacctmgr", res.stderr, res.err_msg)
+        }
+        let limits: Map<str, str> = Map.new()
+        let lines = res.stdout.lines()
+        for raw_line in lines {
+            let line = trim_cr(raw_line)
+            if line.is_empty() {
+                continue
+            }
+            let parts = line.split("|")
+            if parts.len() < 3 || parts[0].is_empty() || !parts[1].is_empty() {
+                continue
+            }
+            limits.insert(ascii_upper(parts[0]), parts[2].clone())
+        }
+        limits
+    }
+
+    fn account_users(cluster: str, account: str, user: str) -> Vec<AccountUser> fails { BankError } {
+        let args: Vec<str> = [
+            "list", "accounts", "withassoc", "-np",
+            "clusters=$cluster",
+            "format=Account,User",
+        ]
+        if !account.is_empty() {
+            args.push("accounts=$account")
+        }
+        if !user.is_empty() {
+            args.push("users=$user")
+        }
+        let res = CommandRunner.run(sacctmgr_bin(), args.view_of())
+        if !res.ok {
+            fail wrap_stderr_err("Unable to run sacctmgr", res.stderr, res.err_msg)
+        }
+        let rows: Vec<AccountUser> = []
+        let lines = res.stdout.lines()
+        for raw_line in lines {
+            let line = raw_line.trim()
+            if line.is_empty() {
+                continue
+            }
+            let parts = line.split("|")
+            if parts.len() < 2 || parts[0].is_empty() || parts[1].is_empty() {
+                continue
+            }
+            rows.push(AccountUser {
+                account: ascii_upper(parts[0]),
+                user: parts[1].clone(),
+            })
+        }
+        rows
+    }
+
+    fn live_share_state(cluster: str, account: str, assoc_id: i64) -> ShareState fails { BankError } {
+        let bin = sshare_bin()
+        require_binary(bin, "sshare is required for safe TRES accounting")?
+        let res = CommandRunner.run(bin, [
+            "-M", cluster.clone(),
+            "-A", account.clone(),
+            "-a", "-n", "-P",
+            "-o", "ID,User,GrpTRESMins,GrpTRESRaw,TRESRunMins",
+        ])
+        if !res.ok {
+            fail wrap_stderr("unable to read live usage from sshare for $account on $cluster; TRES banking requires priority/multifactor", res.stderr)
+        }
+        let id_str = "$assoc_id"
+        let matched: Vec<str> = []
+        let lines = res.stdout.lines()
+        for raw_line in lines {
+            let line = raw_line.trim()
+            if line.is_empty() || line.starts_with("CLUSTER:") {
+                continue
+            }
+            let fields = line.split("|")
+            if fields.len() == 5 && fields[0] == id_str && fields[1].is_empty() {
+                matched.push(line.clone())
+            }
+        }
+        if matched.len() != 1 {
+            fail bank_err("expected one live sshare row for account association $assoc_id ($account); found ${matched.len()}")
+        }
+        let f = matched[0].split("|")
+        ShareState {
+            assoc_id: assoc_id,
+            limits_field: f[2].clone(),
+            raw_field: f[3].clone(),
+            run_field: f[4].clone(),
+        }
+    }
+
+    fn live_usage(q: UsageQuery) -> Vec<UsageRow> fails { BankError } {
+        let acct_csv = std.text.join(q.accounts, ",")
+        if acct_csv.is_empty() {
+            fail bank_err("Unable to run sshare as the account list is empty (the user/account doesn't exist on the cluster perhaps)")
+        }
+        let tres = if q.tres.is_empty() { "cpu" } else { q.tres.clone() }
+        let args: Vec<str> = []
+        if tres == "cpu" && !q.show_committed {
+            args.push("-hp")
+            args.push("-M")
+            args.push(q.cluster.clone())
+            if !q.user.is_empty() {
+                args.push("-u")
+                args.push(q.user.clone())
+            } else {
+                args.push("-a")
+            }
+            args.push("-A")
+            args.push(move acct_csv)
+        } else {
+            args.push("-M")
+            args.push(q.cluster.clone())
+            if !q.user.is_empty() {
+                args.push("-u")
+                args.push(q.user.clone())
+            } else {
+                args.push("-a")
+            }
+            let out_fields = if tres == "cpu" {
+                "Account,User,RawUsage,TRESRunMins"
+            } else if q.show_committed {
+                "Account,User,GrpTRESRaw,TRESRunMins"
+            } else {
+                "Account,User,GrpTRESRaw"
+            }
+            args.push("-A")
+            args.push(move acct_csv)
+            args.push("-n")
+            args.push("-P")
+            args.push("-o")
+            args.push(out_fields)
+        }
+        let res = CommandRunner.run(sshare_bin(), args.view_of())
+        if !res.ok {
+            fail wrap_stderr_err("Unable to run sshare", res.stderr, res.err_msg)
+        }
+        let rows: Vec<UsageRow> = []
+        let lines = res.stdout.lines()
+        for raw_line in lines {
+            let line = raw_line.trim()
+            if line.is_empty() || line.starts_with("CLUSTER:") {
+                continue
+            }
+            let parts = line.split("|")
+            if tres == "cpu" && !q.show_committed {
+                if parts.len() < 5 || parts[0].is_empty() {
+                    continue
+                }
+                rows.push(UsageRow {
+                    account: ascii_upper(parts[0]),
+                    user: parts[1].clone(),
+                    used_mins: secs_to_mins_rounded(parts[4]),
+                    run_mins: 0,
+                })
+            } else if tres == "cpu" {
+                if parts.len() < 4 || parts[0].is_empty() {
+                    continue
+                }
+                let run_val = match extract_tres_key(parts[3], "cpu")? {
+                    .Some(vs) => round_float_str(vs),
+                    .None => 0,
+                }
+                rows.push(UsageRow {
+                    account: ascii_upper(parts[0]),
+                    user: parts[1].clone(),
+                    used_mins: secs_to_mins_rounded(parts[2]),
+                    run_mins: run_val,
+                })
+            } else {
+                if parts.len() < 3 || parts[0].is_empty() {
+                    continue
+                }
+                let used_val = match extract_tres_key(parts[2], tres)? {
+                    .Some(vs) => round_float_str(vs),
+                    .None => 0,
+                }
+                let run_val: i64 = 0
+                if q.show_committed && parts.len() >= 4 {
+                    run_val = match extract_tres_key(parts[3], tres)? {
+                        .Some(rs) => round_float_str(rs),
+                        .None => 0,
+                    }
+                }
+                rows.push(UsageRow {
+                    account: ascii_upper(parts[0]),
+                    user: parts[1].clone(),
+                    used_mins: used_val,
+                    run_mins: run_val,
+                })
+            }
+        }
+        rows
+    }
+
+    fn historical_usage(q: HistoryQuery) -> Vec<UsageRow> fails { BankError } {
+        let acct_csv = std.text.join(q.accounts, ",")
+        if acct_csv.is_empty() {
+            fail bank_err("Unable to run sreport as the account list is empty (the user/account doesn't exist on the cluster perhaps)")
+        }
+        let tres = if q.tres.is_empty() { "cpu" } else { q.tres.clone() }
+        let args: Vec<str> = ["-t", "minutes", "-np"]
+        if tres != "cpu" {
+            args.push("-T")
+            args.push(tres.clone())
+        }
+        args.push("cluster")
+        args.push("AccountUtilizationByUser")
+        args.push("start=${q.start_date}")
+        args.push("end=${q.end_date}")
+        args.push("clusters=${q.cluster}")
+        args.push("account=$acct_csv")
+        let res = CommandRunner.run(sreport_bin(), args.view_of())
+        if !res.ok {
+            fail wrap_stderr_err("Unable to run sreport", res.stderr, res.err_msg)
+        }
+        let rows: Vec<UsageRow> = []
+        let lines = res.stdout.lines()
+        for raw_line in lines {
+            let line = raw_line.trim()
+            if line.is_empty() {
+                continue
+            }
+            let parts = line.split("|")
+            if parts.len() < 5 {
+                continue
+            }
+            let used = if tres != "cpu" && parts.len() >= 6 && eq_ignore_ascii_case(parts[4], tres) {
+                round_float_str(parts[5])
+            } else {
+                round_float_str(parts[4])
+            }
+            rows.push(UsageRow {
+                account: ascii_upper(parts[1]),
+                user: parts[2].clone(),
+                used_mins: used,
+                run_mins: 0,
+            })
+        }
+        rows
+    }
+
+    fn create_account(opts: CreateAccountOptions) fails { BankError } {
+        let parent = if opts.parent.is_empty() { "root" } else { opts.parent.clone() }
+        let args: Vec<str> = [
+            "-i", "add", "account", opts.account.clone(),
+            "cluster=${opts.cluster}", "parent=$parent", "GrpCPUMins=0",
+        ]
+        let _ = append_policy_args(mut args, opts.policy)
+        let res = CommandRunner.run(sacctmgr_bin(), args.view_of())
+        if !res.ok {
+            fail wrap_stderr_err("failed to create account ${opts.account}", res.stderr, res.err_msg)
+        }
+    }
+
+    fn modify_account(opts: ModifyAccountOptions) fails { BankError } {
+        let set_args: Vec<str> = []
+        if append_policy_args(mut set_args, opts.policy) == 0 {
+            fail bank_err("no modification fields specified")
+        }
+        let args: Vec<str> = [
+            "-i", "modify", "account", "where",
+            "account=${opts.account}", "cluster=${opts.cluster}", "set",
+        ]
+        for s in set_args {
+            args.push(s.clone())
+        }
+        let res = CommandRunner.run(sacctmgr_bin(), args.view_of())
+        if !res.ok {
+            fail wrap_stderr_err("failed to modify account ${opts.account}", res.stderr, res.err_msg)
+        }
+    }
+
+    fn delete_account(cluster: str, account: str, parent: str) fails { BankError } {
+        let p = if parent.is_empty() { "root" } else { parent.clone() }
+        let res = CommandRunner.run(sacctmgr_bin(), [
+            "-i", "delete", "account", account.clone(),
+            "cluster=$cluster", "parent=$p",
+        ])
+        if !res.ok {
+            fail wrap_stderr_err("failed to delete account $account", res.stderr, res.err_msg)
+        }
+    }
+
+    fn set_submit_hold(cluster: str, account: str, max_submit_jobs: i64) fails { BankError } {
+        let res = CommandRunner.run(sacctmgr_bin(), [
+            "-i", "modify", "account",
+            "where", "account=$account", "cluster=$cluster",
+            "set", "MaxSubmitJobs=$max_submit_jobs",
+        ])
+        if !res.ok {
+            fail wrap_stderr_err("failed to set MaxSubmitJobs on account $account", res.stderr, res.err_msg)
+        }
+    }
+
+    fn list_accounts(cluster: str, verbose: bool, pipe_format: bool) -> ListAccountsResult fails { BankError } {
+        if !pipe_format {
+            let args: Vec<str> = []
+            if !verbose {
+                args.push("-n")
+            }
+            args.push("list")
+            args.push("associations")
+            args.push("format=cluster%30,account%30")
+            if !cluster.is_empty() {
+                args.push("cluster=$cluster")
+            }
+            let res = CommandRunner.run(sacctmgr_bin(), args.view_of())
+            if !res.ok {
+                fail wrap_stderr_err("failed to list accounts", res.stderr, res.err_msg)
+            }
+            let seen: Set<str> = Set.new()
+            let unique: Vec<str> = []
+            let lines = res.stdout.lines()
+            for raw_line in lines {
+                let line = trim_cr(raw_line)
+                if line.is_empty() || seen.contains(line) {
+                    continue
+                }
+                let _ = seen.insert(line.clone())
+                unique.push(move line)
+            }
+            unique.sort()
+            let out = std.bytes.Bytes.new()
+            for line in unique {
+                out.push_str(line)
+                out.push_byte('\n')
+            }
+            return ListAccountsResult { rows: [], raw_text: out.to_str() ?? "" }
+        }
+
+        let args: Vec<str> = ["-nP", "list", "associations", "format=cluster,account"]
+        if !cluster.is_empty() {
+            args.push("cluster=$cluster")
+        }
+        let res = CommandRunner.run(sacctmgr_bin(), args.view_of())
+        if !res.ok {
+            fail wrap_stderr_err("failed to list accounts", res.stderr, res.err_msg)
+        }
+        let seen: Set<str> = Set.new()
+        let rows: Vec<ProjectRow> = []
+        let lines = res.stdout.lines()
+        for raw_line in lines {
+            let line = raw_line.trim()
+            if line.is_empty() {
+                continue
+            }
+            let parts = line.split("|")
+            if parts.len() < 2 || parts[0].is_empty() || parts[1].is_empty() {
+                continue
+            }
+            let key = "${parts[0]}|${parts[1]}"
+            if seen.contains(key) {
+                continue
+            }
+            let _ = seen.insert(move key)
+            rows.push(ProjectRow { cluster: parts[0].clone(), account: parts[1].clone() })
+        }
+        rows.sort_by { a, b =>
+            if a.cluster < b.cluster {
+                Ordering.Less
+            } else if a.cluster > b.cluster {
+                Ordering.Greater
+            } else if a.account < b.account {
+                Ordering.Less
+            } else if a.account > b.account {
+                Ordering.Greater
+            } else {
+                Ordering.Equal
+            }
+        }
+        ListAccountsResult { rows: move rows, raw_text: "" }
+    }
+
+    fn add_coordinator(account: str, username: str) fails { BankError } {
+        let res = CommandRunner.run(sacctmgr_bin(), [
+            "-i", "add", "coordinator",
+            "account=$account", "names=$username",
+        ])
+        if !res.ok {
+            fail wrap_stderr_err("failed to add coordinator $username to $account", res.stderr, res.err_msg)
+        }
+    }
+
+    fn delete_coordinator(account: str, username: str) fails { BankError } {
+        let res = CommandRunner.run(sacctmgr_bin(), [
+            "-i", "delete", "coordinator",
+            "account=$account", "names=$username",
+        ])
+        if !res.ok {
+            fail wrap_stderr_err("failed to remove coordinator $username from $account", res.stderr, res.err_msg)
+        }
+    }
+
+    fn list_coordinators(account: str) -> Vec<CoordinatorRow> fails { BankError } {
+        let args: Vec<str> = ["-nP", "list", "accounts", "withcoordinator", "format=Account,Coordinators"]
+        if !account.is_empty() {
+            args.push("names=$account")
+        }
+        let res = CommandRunner.run(sacctmgr_bin(), args.view_of())
+        if !res.ok {
+            fail wrap_stderr_err("failed to list coordinators", res.stderr, res.err_msg)
+        }
+        let rows: Vec<CoordinatorRow> = []
+        let lines = res.stdout.lines()
+        for raw_line in lines {
+            let line = raw_line.trim()
+            if line.is_empty() {
+                continue
+            }
+            let parts = line.split("|")
+            if parts.len() < 2 || parts[0].is_empty() {
+                continue
+            }
+            rows.push(CoordinatorRow {
+                account: parts[0].clone(),
+                coordinators: parse_csv_items(parts[1]),
+            })
+        }
+        rows
+    }
+
+    fn add_project_user(opts: AddProjectUserOptions) fails { BankError } {
+        let args: Vec<str> = [
+            "-i", "add", "user", opts.username.clone(),
+            "account=${opts.account}", "cluster=${opts.cluster}",
+        ]
+        let _ = append_policy_args(mut args, opts.policy)
+        let res = CommandRunner.run(sacctmgr_bin(), args.view_of())
+        if !res.ok {
+            fail wrap_stderr_err("failed to add user ${opts.username} to account ${opts.account}", res.stderr, res.err_msg)
+        }
+        if opts.set_default {
+            let res2 = CommandRunner.run(sacctmgr_bin(), [
+                "-i", "update", "users",
+                "set", "DefaultAccount=${opts.account}",
+                "where", "user=${opts.username}", "cluster=${opts.cluster}",
+            ])
+            if !res2.ok {
+                fail wrap_stderr_err("failed to set default account for user ${opts.username}", res2.stderr, res2.err_msg)
+            }
+        }
+    }
+
+    fn delete_project_user(cluster: str, account: str, username: str) fails { BankError } {
+        let res = CommandRunner.run(sacctmgr_bin(), [
+            "-i", "delete", "user", username.clone(),
+            "account=$account", "cluster=$cluster",
+        ])
+        if !res.ok {
+            fail wrap_stderr_err("failed to remove user $username from account $account", res.stderr, res.err_msg)
+        }
+    }
+
+    fn create_user(opts: CreateUserOptions) fails { BankError } {
+        let args: Vec<str> = [
+            "-i", "add", "user",
+            "cluster=${opts.cluster}", "name=${opts.username}", "account=${opts.account}",
+        ]
+        let _ = append_policy_args(mut args, opts.policy)
+        let res = CommandRunner.run(sacctmgr_bin(), args.view_of())
+        if !res.ok {
+            fail wrap_stderr_err("failed to create user ${opts.username}", res.stderr, res.err_msg)
+        }
+    }
+
+    fn modify_user(opts: ModifyUserOptions) fails { BankError } {
+        let set_args: Vec<str> = []
+        if append_policy_args(mut set_args, opts.policy) == 0 {
+            fail bank_err("no modification fields specified")
+        }
+        let args: Vec<str> = [
+            "-i", "modify", "user", "where",
+            "name=${opts.username}", "cluster=${opts.cluster}",
+        ]
+        if !opts.account.is_empty() {
+            args.push("account=${opts.account}")
+        }
+        args.push("set")
+        for s in set_args {
+            args.push(s.clone())
+        }
+        let res = CommandRunner.run(sacctmgr_bin(), args.view_of())
+        if !res.ok {
+            fail wrap_stderr_err("failed to modify user ${opts.username}", res.stderr, res.err_msg)
+        }
+    }
+
+    fn delete_user(cluster: str, account: str, username: str) fails { BankError } {
+        let args: Vec<str> = [
+            "-i", "delete", "user", "where",
+            "name=$username", "cluster=$cluster",
+        ]
+        if !account.is_empty() {
+            args.push("account=$account")
+        }
+        let res = CommandRunner.run(sacctmgr_bin(), args.view_of())
+        if !res.ok {
+            fail wrap_stderr_err("failed to delete user $username", res.stderr, res.err_msg)
+        }
+    }
+
+    fn list_users(opts: ListUsersOptions) -> ListUsersResult fails { BankError } {
+        let args: Vec<str> = []
+        if !opts.pipe_format {
+            if !opts.verbose {
+                args.push("-n")
+            }
+        } else {
+            args.push("-nP")
+        }
+        args.push("list")
+        args.push("users")
+        if !opts.cluster.is_empty() {
+            args.push("cluster=${opts.cluster}")
+        }
+        if !opts.account.is_empty() {
+            args.push("DefaultAccount=${opts.account}")
+        }
+        if !opts.username.is_empty() {
+            args.push("names=${opts.username}")
+        }
+        if !opts.pipe_format {
+            args.push("format=User,DefaultAccount%15,AdminLevel%15")
+        } else {
+            args.push("format=User,DefaultAccount,AdminLevel")
+        }
+        let res = CommandRunner.run(sacctmgr_bin(), args.view_of())
+        if !res.ok {
+            fail wrap_stderr_err("failed to list users", res.stderr, res.err_msg)
+        }
+        if !opts.pipe_format {
+            return ListUsersResult { rows: [], raw_text: res.stdout }
+        }
+        let rows: Vec<UserRow> = []
+        let lines = res.stdout.lines()
+        for raw_line in lines {
+            let line = trim_cr(raw_line)
+            if line.trim().is_empty() {
+                continue
+            }
+            let parts = line.split("|")
+            if parts.len() >= 3 {
+                rows.push(UserRow {
+                    user: parts[0].trim().clone(),
+                    default_account: parts[1].trim().clone(),
+                    admin_level: parts[2].trim().clone(),
+                })
+            } else if parts.len() == 2 {
+                rows.push(UserRow {
+                    user: parts[0].trim().clone(),
+                    default_account: parts[1].trim().clone(),
+                    admin_level: "",
+                })
+            }
+        }
+        ListUsersResult { rows: move rows, raw_text: "" }
+    }
+
+    fn default_account(cluster: str, username: str) -> str fails { BankError } {
+        let args: Vec<str> = ["-nP", "list", "users"]
+        if !cluster.is_empty() {
+            args.push("withassoc")
+            args.push("cluster=$cluster")
+        }
+        args.push("names=$username")
+        args.push("format=DefaultAccount%30")
+        let res = CommandRunner.run(sacctmgr_bin(), args.view_of())
+        if !res.ok {
+            fail wrap_stderr_err("failed to query default account for $username", res.stderr, res.err_msg)
+        }
+        first_field(first_line(res.stdout)).trim().clone()
+    }
+
+    fn default_account_verbose(cluster: str, username: str) -> str fails { BankError } {
+        let args: Vec<str> = ["list", "users", "withassoc"]
+        if !cluster.is_empty() {
+            args.push("cluster=$cluster")
+        }
+        args.push("names=$username")
+        args.push("format=user%30,cluster%30,DefaultAccount%30")
+        let res = CommandRunner.run(sacctmgr_bin(), args.view_of())
+        if !res.ok {
+            fail wrap_stderr_err("failed to query default account for $username", res.stderr, res.err_msg)
+        }
+        res.stdout
+    }
+
+    /// Issues up to two separate sacct calls to preserve the t/functional.sh mock contract.
+    fn job_cpu_time(cluster: str, account: str, job_id: i64) -> JobCPUTimeResult fails { BankError } {
+        let job_str = "$job_id"
+        let cargs = sacct_cluster_args(cluster)
+        let resolved = account.clone()
+
+        if resolved.is_empty() {
+            let args: Vec<str> = ["-X", "-P", "-n"]
+            for a in cargs {
+                args.push(a.clone())
+            }
+            args.push("--format")
+            args.push("account")
+            args.push("-j")
+            args.push(job_str.clone())
+            let res = CommandRunner.run(sacct_bin(), args.view_of())
+            if !res.ok {
+                fail wrap_stderr("failed to query sacct for jobid $job_id", res.stderr)
+            }
+            resolved = first_field(first_line(res.stdout)).trim().clone()
+            if resolved.is_empty() {
+                fail bank_err("unable to determine account for jobid $job_id")
+            }
+        }
+
+        let args2: Vec<str> = ["-X", "-P", "-n"]
+        for a in cargs {
+            args2.push(a.clone())
+        }
+        args2.push("--format")
+        args2.push("cputime")
+        args2.push("-j")
+        args2.push(move job_str)
+        let res2 = CommandRunner.run(sacct_bin(), args2.view_of())
+        if !res2.ok {
+            fail wrap_stderr("failed to query sacct for jobid $job_id", res2.stderr)
+        }
+        let cpu_time = first_field(first_line(res2.stdout)).trim().clone()
+        if cpu_time.is_empty() {
+            fail bank_err("jobid $job_id not found or has no CPUTime")
+        }
+        JobCPUTimeResult { account: move resolved, cpu_time: move cpu_time }
+    }
+
+    fn job_tres_elapsed(cluster: str, account: str, job_id: i64) -> JobTRESElapsedResult fails { BankError } {
+        let args: Vec<str> = ["-X", "-P", "-n"]
+        for a in sacct_cluster_args(cluster) {
+            args.push(a.clone())
+        }
+        args.push("--format")
+        args.push("Account,AllocTRES,Elapsed")
+        args.push("-j")
+        args.push("$job_id")
+        let res = CommandRunner.run(sacct_bin(), args.view_of())
+        if !res.ok {
+            fail wrap_stderr("failed to query sacct for jobid $job_id", res.stderr)
+        }
+        let line = first_line(res.stdout).trim().clone()
+        let parts = line.split("|")
+        if line.is_empty() || parts.len() < 3 {
+            fail bank_err("jobid $job_id not found or has no accounting record")
+        }
+        let resolved = if account.is_empty() {
+            let a = parts[0].trim().clone()
+            if a.is_empty() {
+                fail bank_err("unable to determine account for jobid $job_id")
+            }
+            a
+        } else {
+            account.clone()
+        }
+        JobTRESElapsedResult {
+            account: move resolved,
+            alloc_tres: parts[1].clone(),
+            elapsed: parts[2].trim().clone(),
+        }
+    }
+
+    fn submit_batch(script_path: str) -> BatchOutput {
+        let res = CommandRunner.run(sbatch_bin(), [script_path.clone()])
+        BatchOutput {
+            stdout: res.stdout,
+            stderr: res.stderr,
+            ok: res.ok,
+            err_msg: res.err_msg,
+        }
+    }
+}

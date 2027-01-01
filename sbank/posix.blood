@@ -1,0 +1,94 @@
+pub extern service Posix {
+    fn flock_open_nb(path: std.ffi.CStr) -> i32 = "sbank_flock_open_nb"
+    fn flock_close(fd: i32) -> i32 = "sbank_flock_close"
+    fn audit_verify_writable(path: std.ffi.CStr) -> i32 = "sbank_audit_verify_writable"
+    fn audit_append_locked(path: std.ffi.CStr, data: [u8]) -> i32 = "sbank_audit_append_locked"
+    fn gethostname(mut buf: [u8]) -> i32 = "sbank_gethostname"
+    fn current_username(mut buf: [u8]) -> i32 = "sbank_current_username"
+    fn is_executable(path: std.ffi.CStr) -> i32 = "sbank_is_executable"
+}
+
+pub fn posix_flock_open_nb(path: str) -> i32 needs { Posix } fails { BankError } {
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) catch {
+            std.Malformed { .. } => fail bank_err("lock path contains NUL byte: $path")
+        }
+        Posix.flock_open_nb(cpath)
+    }
+}
+
+pub fn posix_flock_close(fd: i32) needs { Posix } {
+    let _ = Posix.flock_close(fd)
+}
+
+pub fn posix_audit_verify_writable(path: str) -> bool needs { Posix } {
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) catch {
+            std.Malformed { .. } => return false
+        }
+        Posix.audit_verify_writable(cpath) == 0
+    }
+}
+
+pub fn posix_audit_append_locked(path: str, data: [u8]) -> i32 needs { Posix } {
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) catch {
+            std.Malformed { .. } => return -1
+        }
+        Posix.audit_append_locked(cpath, data)
+    }
+}
+
+pub fn posix_gethostname() -> str needs { Posix } {
+    let buf: Vec<u8> = Vec.filled(256, 0)
+    let n = Posix.gethostname(mut buf.items.slice_mut(0, 256))
+    if n <= 0 {
+        return ""
+    }
+    let slice = buf.slice(0, n.to_u64())
+    std.text.from_utf8(slice) ?? ""
+}
+
+pub fn posix_current_username() -> str needs { Posix } {
+    let buf: Vec<u8> = Vec.filled(256, 0)
+    let n = Posix.current_username(mut buf.items.slice_mut(0, 256))
+    if n <= 0 {
+        return ""
+    }
+    let slice = buf.slice(0, n.to_u64())
+    std.text.from_utf8(slice) ?? ""
+}
+
+pub fn posix_is_executable(path: str) -> bool needs { Posix } {
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) catch {
+            std.Malformed { .. } => return false
+        }
+        Posix.is_executable(cpath) == 1
+    }
+}
+
+pub fn look_path(bin: str) -> Option<str> needs { Posix, std.sys.Env } {
+    if bin.is_empty() {
+        return .None
+    }
+    if bin.contains("/") {
+        if posix_is_executable(bin) {
+            return .Some(bin.clone())
+        }
+        return .None
+    }
+    let path_env = std.sys.Env.var("PATH") ?? ""
+    if path_env.is_empty() {
+        return .None
+    }
+    let dirs = path_env.split(":")
+    for d in dirs {
+        let dir = if d.is_empty() { "." } else { d }
+        let candidate = std.path.join(dir, bin)
+        if posix_is_executable(candidate) {
+            return .Some(candidate)
+        }
+    }
+    .None
+}

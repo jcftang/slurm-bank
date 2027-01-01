@@ -1,0 +1,101 @@
+test "audit_json_roundtrip_and_query" {
+    let e1 = AuditEntry {
+        ts: "2026-03-01T12:00:00Z",
+        op: "deposit",
+        actor: "alice",
+        host: "head1",
+        cluster: "hpc",
+        account: "proj-a",
+        tres: "cpu",
+        delta_hours: 10,
+        before_mins: 600,
+        after_mins: 1200,
+        job_id: 0,
+        reason: "",
+        forced: false,
+    }
+    let enc1 = encode_audit_entry_compact(e1)
+    assert !enc1.contains("job_id")
+    assert !enc1.contains("reason")
+    assert !enc1.contains("forced")
+    let dec1 = decode_audit_entry(enc1)?
+    assert dec1.op == "deposit" && dec1.delta_hours == 10 && dec1.after_mins == 1200
+
+    let e2 = AuditEntry {
+        ts: "2026-03-10T15:30:00Z",
+        op: "refund",
+        actor: "bob",
+        host: "head1",
+        cluster: "HPC",
+        account: "proj-a",
+        tres: "gres/gpu",
+        delta_hours: 4,
+        before_mins: 120,
+        after_mins: 360,
+        job_id: 4242,
+        reason: "node crash",
+        forced: true,
+    }
+    let enc2 = encode_audit_entry_compact(e2)
+    assert enc2.contains("\"job_id\":4242")
+    assert enc2.contains("\"forced\":true")
+
+    let content = "$enc1\n{not json\n$enc2\n"
+    assert (try scan_audit_text_for_refund(content, "hpc", 4242, "gres/gpu")).is_err()
+
+    let clean_content = "$enc1\n$enc2\n"
+    assert scan_audit_text_for_refund(clean_content, "hpc", 4242, "gres/gpu")? == "2026-03-10T15:30:00Z"
+    assert scan_audit_text_for_refund(clean_content, "hpc", 9999, "gres/gpu")? == ""
+
+    let bad_ts_line = "{\"ts\":\"not-a-date\",\"op\":\"deposit\",\"cluster\":\"hpc\",\"account\":\"proj-a\",\"tres\":\"cpu\",\"delta_hours\":1,\"before_mins\":0,\"after_mins\":60}"
+    let mixed = "$enc1\n{bad\n$bad_ts_line\n$enc2\n"
+    let qres = query_audit_text(mixed, AuditFilter {
+        cluster: "hpc",
+        account: "",
+        tres: "",
+        op: "",
+        start_date: "2026-03-01",
+        end_date: "2026-03-31",
+        limit: 1,
+    })?
+    assert qres.skipped_lines == 2
+    assert qres.entries.len() == 1
+    assert qres.entries[0].op == "refund"
+}
+
+test "lock_filename_and_canonical_accounts" {
+    let f1 = lock_filename("Cluster-A", "Proj/1")
+    let f2 = lock_filename("cluster-a", "proj/1")
+    assert f1 == f2
+    assert f1.starts_with("sbank.cluster-a_proj_1.")
+    assert f1.ends_with(".lock")
+
+    let ord = canonical_accounts(["Zebra", "alpha", "ALPHA", "beta"])
+    assert ord.len() == 3
+    assert ord[0] == "alpha"
+    assert ord[1] == "beta"
+    assert ord[2] == "Zebra"
+}
+
+test "posix_cksum_matches_system_binary" {
+    assert posix_cksum(std.bytes.of_str("")) == 4294967295
+    assert posix_cksum(std.bytes.of_str("hello\n")) == 3015617425
+    assert posix_cksum(std.bytes.of_str("cluster-a|acct-1")) == 940812140
+}
+
+test "file_locker_contention_and_release" {
+    provide { std.sys.Host, Posix, Locker.File } {
+        let tmp = std.r#test.TempDir.with_prefix("sbank-lock-test")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        // Use tmp.path via Env override test would mutate process env; verify direct flock_open_nb contention.
+        let lock_path = std.path.join(tmp.path(), lock_filename("hpc", "acct-a"))
+        let fd1 = posix_flock_open_nb(lock_path)?
+        assert fd1 >= 0
+        let fd2 = posix_flock_open_nb(lock_path)?
+        assert fd2 == -2
+        posix_flock_close(fd1)
+        let fd3 = posix_flock_open_nb(lock_path)?
+        assert fd3 >= 0
+        posix_flock_close(fd3)
+    }
+}

@@ -17,12 +17,19 @@ case "$version" in
 		;;
 esac
 
-if ! sed "s/^var Version = \".*\"$/var Version = \"$version\"/g" internal/cli/cli.go > internal/cli/.cli.go.new; then
-	echo "Could not replace Version variable." >&2
-	rm -f internal/cli/.cli.go.new
+if ! sed "s/^    \"[0-9][0-9.]*\"$/    \"$version\"/" sbank/cli.blood > sbank/.cli.blood.new; then
+	echo "Could not replace version in sbank/cli.blood." >&2
+	rm -f sbank/.cli.blood.new
 	exit 2
 fi
-mv internal/cli/.cli.go.new internal/cli/cli.go
+mv sbank/.cli.blood.new sbank/cli.blood
+
+if ! sed "s/^    version: \".*\",$/    version: \"$version\",/" package.blood > .package.blood.new; then
+	echo "Could not replace version in package.blood." >&2
+	rm -f .package.blood.new
+	exit 2
+fi
+mv .package.blood.new package.blood
 
 if ! sed "s/^Version:.*$/Version:        $version/g" slurm-bank.spec > .slurm-bank.spec.new; then
 	echo "Could not replace Version in slurm-bank.spec." >&2
@@ -33,7 +40,8 @@ mv .slurm-bank.spec.new slurm-bank.spec
 
 printf 'slurm-bank-%s\n' "$version" > VERSION
 
-git add internal/cli/cli.go
+git add sbank/cli.blood
+git add package.blood
 git add VERSION
 git add slurm-bank.spec
 git commit -m "Bumped version number to $version"

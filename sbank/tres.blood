@@ -1,0 +1,187 @@
+@derive(std.Eq)
+pub struct Tres {
+    pub raw: str,
+}
+
+pub fn tres_cpu() -> Tres { Tres { raw: "cpu" } }
+pub fn tres_billing() -> Tres { Tres { raw: "billing" } }
+pub fn tres_node() -> Tres { Tres { raw: "node" } }
+
+pub fn parse_tres(raw: str) -> Tres fails { BankError } {
+    if raw.is_empty() {
+        return tres_cpu()
+    }
+    validate_tres(raw)?
+    Tres { raw: raw.clone() }
+}
+
+pub fn tres_str(t: Tres) -> str {
+    t.raw.clone()
+}
+
+pub fn tres_is_cpu(t: Tres) -> bool {
+    t.raw == "cpu"
+}
+
+pub fn tres_is_gpu(t: Tres) -> bool {
+    is_gpu_tres(t.raw)
+}
+
+pub fn tres_limit_key(t: Tres) -> str {
+    if tres_is_cpu(t) {
+        return "CPU"
+    }
+    t.raw.clone()
+}
+
+pub fn tres_unit_prefix(t: Tres) -> str {
+    if tres_is_cpu(t) {
+        return "CPU"
+    }
+    if tres_is_gpu(t) {
+        return "GPU"
+    }
+    if t.raw == "billing" {
+        return "billing"
+    }
+    t.raw.clone()
+}
+
+pub fn tres_hour_label(t: Tres) -> str {
+    if tres_is_gpu(t) {
+        return "GPU-hour"
+    }
+    if t.raw == "billing" {
+        return "billing-hour"
+    }
+    "TRES"
+}
+
+pub fn tres_statement_header(t: Tres) -> (str, str) {
+    if tres_is_cpu(t) {
+        return ("CPU hrs", "CPU Hours")
+    }
+    if tres_is_gpu(t) {
+        if t.raw == "gres/gpu" {
+            return ("GPU hrs", "GPU Hours")
+        }
+        return ("${t.raw} hrs", "${t.raw} Hours")
+    }
+    if t.raw == "billing" {
+        return ("Billing hrs", "Billing Hours")
+    }
+    ("${t.raw} hrs", "${t.raw} Hours")
+}
+
+@derive(std.Eq, Copy)
+pub struct Limit {
+    pub set: bool,
+    pub mins: i64,
+}
+
+pub fn parse_limit_field(raw: str, label: str) -> Limit fails { BankError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed == "-1" {
+        return Limit { set: false, mins: 0 }
+    }
+    let v = parse_uint(trimmed, label)?
+    Limit { set: true, mins: v }
+}
+
+pub struct TresMap {
+    pub entries: Map<str, str>,
+    pub order: Vec<str>,
+}
+
+pub fn parse_tres_map(raw: str) -> TresMap fails { BankError } {
+    let entries: Map<str, str> = Map.new()
+    let order: Vec<str> = []
+    let parts = raw.split(",")
+    for p in parts {
+        let item = p.trim()
+        if item.is_empty() {
+            continue
+        }
+        match cut_first(item, "=") {
+            .None => continue,
+            .Some((rk, rv)) => {
+                let k = rk.trim().clone()
+                if entries.contains(k) {
+                    fail bank_err("duplicate $k entries in Slurm TRES data")
+                }
+                entries.insert(k.clone(), rv.trim().clone())
+                order.push(move k)
+            }
+        }
+    }
+    TresMap { entries: move entries, order: move order }
+}
+
+pub fn tres_map_lookup(m: TresMap, key: str) -> Option<str> {
+    m.entries.lookup(key)
+}
+
+pub fn tres_map_limit(m: TresMap, t: Tres, label: str) -> Limit fails { BankError } {
+    match m.entries.lookup(t.raw) {
+        .None => Limit { set: false, mins: 0 },
+        .Some(raw) => parse_limit_field(raw, label)?,
+    }
+}
+
+pub fn tres_map_positive_count(m: TresMap, t: Tres, raw_source: str) -> i64 fails { BankError } {
+    let val = match m.entries.lookup(t.raw) {
+        .None => fail bank_err("job has no allocated ${t.raw} in AllocTRES '$raw_source'"),
+        .Some(v) => v,
+    }
+    if val.is_empty() {
+        fail bank_err("job has no allocated ${t.raw} in AllocTRES '$raw_source'")
+    }
+    let n = parse_uint(val, "allocated ${t.raw}") catch {
+        BankError { .. } => fail bank_err("job has non-positive allocated ${t.raw} ($val)")
+    }
+    if n <= 0 {
+        fail bank_err("job has non-positive allocated ${t.raw} ($val)")
+    }
+    n
+}
+
+pub fn parse_alloc_tres(alloc_tres: str, t: Tres) -> i64 fails { BankError } {
+    let m = parse_tres_map(alloc_tres)?
+    tres_map_positive_count(m, t, alloc_tres)?
+}
+
+pub fn parse_billing_weights(spec: str) -> Map<str, f64> {
+    let weights: Map<str, f64> = Map.new()
+    let parts = spec.split(",")
+    for p in parts {
+        let item = p.trim()
+        match cut_first(item, "=") {
+            .None => continue,
+            .Some((rk, rv)) => {
+                let v_str = rv.trim()
+                let f = std.num.parse_f64(v_str) catch {
+                    std.Malformed { .. } => continue
+                }
+                if f < 0.0 {
+                    continue
+                }
+                weights.insert(ascii_lower(rk.trim()), f)
+            }
+        }
+    }
+    weights
+}
+
+pub fn round_secs_to_hours(total_secs: i64, overflow_msg: str) -> i64 fails { BankError } {
+    if total_secs < 0 {
+        fail bank_err("duration must be non-negative")
+    }
+    if total_secs > MAX_INT - 1800 {
+        fail bank_err(overflow_msg)
+    }
+    let hours = (total_secs + 1800) / 3600
+    if hours == 0 {
+        return 1
+    }
+    hours
+}

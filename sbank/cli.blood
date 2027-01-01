@@ -1,0 +1,1256 @@
+pub fn version() -> str {
+    "1.5.0"
+}
+
+pub service Output {
+    fn write_out(s: str)
+    fn write_err(s: str)
+}
+
+pub layer Output.Stdio: Output needs { std.sys.Stdio } {
+    fn write_out(s: str) {
+        std.sys.Stdio.write_out(std.bytes.of_str(s)) catch {
+            std.sys.IoError { kind, path } => {
+                if kind is .BrokenPipe {
+                    return
+                }
+                std.sys.Stdio.eprintln("warn: stdout write failed ($path)")
+            }
+        }
+    }
+    fn write_err(s: str) {
+        std.sys.Stdio.write_err_bytes(std.bytes.of_str(s)) catch {
+            std.sys.IoError { kind, path } => {
+                if !(kind is .BrokenPipe) {
+                    let _ = path
+                }
+            }
+        }
+    }
+}
+
+fn die_usage(fs: FlagSet, msg: str) -> u8 needs { Output } {
+    if !msg.is_empty() {
+        Output.write_err("error: $msg\n")
+    }
+    Output.write_err(fs_format_help(fs))
+    1
+}
+
+fn die_err(msg: str) -> u8 needs { Output } {
+    if !msg.is_empty() {
+        Output.write_err("error: $msg\n")
+    }
+    1
+}
+
+fn add_cluster_flag(mut fs: FlagSet, desc: str) {
+    let d = if desc.is_empty() { "specify a cluster" } else { desc }
+    fs_add_str(mut fs, "cluster", 'c', "", d)
+}
+
+fn add_account_flag(mut fs: FlagSet, desc: str) {
+    let d = if desc.is_empty() { "specify a slurm account" } else { desc }
+    fs_add_str(mut fs, "account", 'a', "", d)
+}
+
+fn add_user_flag(mut fs: FlagSet, desc: str) {
+    let d = if desc.is_empty() { "specify a user" } else { desc }
+    fs_add_str(mut fs, "user", 'u', "", d)
+}
+
+fn add_tres_flag(mut fs: FlagSet, def: str, desc: str) {
+    fs_add_str(mut fs, "tres", 'r', def, desc)
+}
+
+fn add_format_flag(mut fs: FlagSet) {
+    fs_add_str(mut fs, "format", 'F', "text", "output format: text, json, or csv")
+}
+
+fn add_reason_flag(mut fs: FlagSet) {
+    fs_add_str(mut fs, "reason", 0, "", "optional audit log reason")
+}
+
+fn split_subaction(args: [str]) -> (str, Vec<str>) {
+    if !args.is_empty() && !args[0].is_empty() && !args[0].starts_with("-") {
+        let rest: Vec<str> = []
+        for i in 1..args.len() {
+            rest.push(args[i].clone())
+        }
+        return (args[0].clone(), move rest)
+    }
+    let all: Vec<str> = []
+    for i in 0..args.len() {
+        all.push(args[i].clone())
+    }
+    ("default", move all)
+}
+
+fn parse_cmd_flags(mut fs: FlagSet, args: [str], stop_at_first: bool) -> u8 needs { Output } {
+    fs_parse(mut fs, args, stop_at_first) catch {
+        HelpRequested {} => {
+            Output.write_err(fs_format_help(fs))
+            return 2
+        }
+        UsageError { msg } => {
+            let _ = die_usage(fs, msg)
+            return 1
+        }
+    }
+    0
+}
+
+fn print_top_usage() needs { Output } {
+    Output.write_out("usage: sbank project  <ARGS>
+   or: sbank user     <ARGS>
+   or: sbank deposit  <ARGS>
+   or: sbank deduct   <ARGS>
+   or: sbank transfer <ARGS>
+   or: sbank balance  <ARGS>
+   or: sbank audit    <ARGS>
+   or: sbank time     <ARGS>
+   or: sbank cluster  <ARGS>
+   or: sbank submit   <ARGS>
+   or: sbank refund   <ARGS>
+   or: sbank version  <ARGS>
+
+Available commands are:
+    project    Manage projects, accounts, suspensions, and coordinators
+    user       Manage users and per-user limits
+    deposit    Deposit hours to an account
+    deduct     Deduct hours from an account
+    transfer   Transfer hours atomically between accounts
+    balance    Show balance sheet of account(s)
+    audit      Query banking audit log entries
+    time       Time calculator
+    cluster    Manage clusters and inspect billing weights
+    submit     Wrapper to submit jobs
+    refund     Refund hours for a given jobid
+    version    Show version information
+
+Try 'sbank <command> help' for details.
+
+")
+}
+
+// --- version ---
+
+fn run_version(args: [str]) -> u8 needs { Output } {
+    let (action, _) = split_subaction(args)
+    if action == "default" {
+        Output.write_out("${version()}\n")
+        return 0
+    }
+    if action == "help" {
+        Output.write_out("usage: sbank version\n")
+        return 0
+    }
+    Output.write_err("warn: Unknown subcommand: '$action'\n")
+    Output.write_out("usage: sbank version\n")
+    1
+}
+
+// --- deposit ---
+
+fn print_deposit_usage() needs { Output } {
+    Output.write_out("usage: sbank deposit -c CLUSTER -a ACCOUNT -t TIME [-r TRES] [--reason TEXT]
+
+       TRES may be 'cpu' (default), 'gres/gpu', 'gres/gpu:<model>', 'billing', 'node', or 'license/<name>'
+
+")
+}
+
+fn run_deposit(args: [str]) -> u8 needs { Slurm, Locker, AuditLedger, std.sys.Clock, HostInfo, DebugLog, Output } {
+    let (action, rest) = split_subaction(args)
+    if action == "help" {
+        print_deposit_usage()
+        return 0
+    }
+    if action != "default" && action != "deposit" {
+        Output.write_err("warn: Unknown subcommand: '$action'\n")
+        print_deposit_usage()
+        return 1
+    }
+    let fs = new_flag_set("sbank deposit")
+    add_account_flag(mut fs, "")
+    add_cluster_flag(mut fs, "")
+    fs_add_str(mut fs, "time", 't', "0", "specify time in whole hours")
+    add_tres_flag(mut fs, "cpu", "resource to credit: cpu, gres/gpu, gres/gpu:<model>, billing, node, or license/<name>")
+    add_reason_flag(mut fs)
+    let prc = parse_cmd_flags(mut fs, rest.view_of(), false)
+    if prc == 2 { return 0 }
+    if prc != 0 { return 1 }
+    deposit(
+        fs_get_str(fs, "cluster"),
+        fs_get_str(fs, "account"),
+        fs_get_str(fs, "time"),
+        fs_get_str(fs, "tres"),
+        fs_get_str(fs, "reason"),
+    ) catch {
+        e => return die_err(e.msg)
+    }
+    0
+}
+
+// --- deduct ---
+
+fn print_deduct_usage() needs { Output } {
+    Output.write_out("usage: sbank deduct -c CLUSTER -a ACCOUNT -t TIME [-r TRES] [--reason TEXT]
+
+       TRES may be 'cpu' (default), 'gres/gpu', 'gres/gpu:<model>', 'billing', 'node', or 'license/<name>'
+
+")
+}
+
+fn run_deduct(args: [str]) -> u8 needs { Slurm, Locker, AuditLedger, std.sys.Clock, HostInfo, DebugLog, Output } {
+    let (action, rest) = split_subaction(args)
+    if action == "help" {
+        print_deduct_usage()
+        return 0
+    }
+    if action != "default" && action != "deduct" {
+        Output.write_err("warn: Unknown subcommand: '$action'\n")
+        print_deduct_usage()
+        return 1
+    }
+    let fs = new_flag_set("sbank deduct")
+    add_account_flag(mut fs, "")
+    add_cluster_flag(mut fs, "")
+    fs_add_str(mut fs, "time", 't', "0", "specify time in whole hours")
+    add_tres_flag(mut fs, "cpu", "resource to debit: cpu, gres/gpu, gres/gpu:<model>, billing, node, or license/<name>")
+    add_reason_flag(mut fs)
+    let prc = parse_cmd_flags(mut fs, rest.view_of(), false)
+    if prc == 2 { return 0 }
+    if prc != 0 { return 1 }
+    deduct(
+        fs_get_str(fs, "cluster"),
+        fs_get_str(fs, "account"),
+        fs_get_str(fs, "time"),
+        fs_get_str(fs, "tres"),
+        fs_get_str(fs, "reason"),
+    ) catch {
+        e => return die_err(e.msg)
+    }
+    0
+}
+
+// --- transfer ---
+
+fn print_transfer_usage() needs { Output } {
+    Output.write_out("usage: sbank transfer -c CLUSTER --from ACCOUNT --to ACCOUNT -t TIME [-r TRES] [--reason TEXT]
+
+       TRES may be 'cpu' (default), 'gres/gpu', 'gres/gpu:<model>', 'billing', 'node', or 'license/<name>'
+
+")
+}
+
+fn run_transfer(args: [str]) -> u8 needs { Slurm, Locker, AuditLedger, std.sys.Clock, HostInfo, DebugLog, Output } {
+    let (action, rest) = split_subaction(args)
+    if action == "help" {
+        print_transfer_usage()
+        return 0
+    }
+    if action != "default" && action != "transfer" {
+        Output.write_err("warn: Unknown subcommand: '$action'\n")
+        print_transfer_usage()
+        return 1
+    }
+    let fs = new_flag_set("sbank transfer")
+    add_cluster_flag(mut fs, "")
+    fs_add_str(mut fs, "from", 0, "", "source slurm account")
+    fs_add_str(mut fs, "to", 0, "", "destination slurm account")
+    fs_add_str(mut fs, "time", 't', "0", "specify time in whole hours")
+    add_tres_flag(mut fs, "cpu", "resource to transfer")
+    add_reason_flag(mut fs)
+    let prc = parse_cmd_flags(mut fs, rest.view_of(), false)
+    if prc == 2 { return 0 }
+    if prc != 0 { return 1 }
+    transfer(
+        fs_get_str(fs, "cluster"),
+        fs_get_str(fs, "from"),
+        fs_get_str(fs, "to"),
+        fs_get_str(fs, "time"),
+        fs_get_str(fs, "tres"),
+        fs_get_str(fs, "reason"),
+    ) catch {
+        e => return die_err(e.msg)
+    }
+    0
+}
+
+// --- audit ---
+
+fn print_audit_usage() needs { Output } {
+    Output.write_out("usage: sbank audit [list] [-c CLUSTER] [-a ACCOUNT] [-r TRES] [--op OP] [-s START] [-e END] [-n LIMIT] [-F FORMAT]
+
+       Reads entries from SLURMBANK_AUDIT_LOG.
+       START/END accept yyyy-mm-dd or RFC3339 timestamps.
+
+")
+}
+
+fn run_audit(args: [str]) -> u8 needs { AuditLedger, Output } {
+    let (action, rest) = split_subaction(args)
+    if action == "help" {
+        print_audit_usage()
+        return 0
+    }
+    if action != "default" && action != "list" {
+        Output.write_err("warn: Unknown subcommand: '$action'\n")
+        print_audit_usage()
+        return 1
+    }
+    let fs = new_flag_set("sbank audit list")
+    add_cluster_flag(mut fs, "filter by cluster")
+    add_account_flag(mut fs, "filter by account")
+    add_tres_flag(mut fs, "", "filter by TRES")
+    fs_add_str(mut fs, "op", 0, "", "filter by operation (deposit, deduct, refund, expire, transfer_out, transfer_in, suspend, resume)")
+    fs_add_str(mut fs, "startdate", 's', "", "start date (yyyy-mm-dd or RFC3339)")
+    fs_add_str(mut fs, "enddate", 'e', "", "end date (yyyy-mm-dd or RFC3339)")
+    fs_add_int(mut fs, "limit", 'n', 0, "show at most the last N matching entries")
+    add_format_flag(mut fs)
+    let prc = parse_cmd_flags(mut fs, rest.view_of(), false)
+    if prc == 2 { return 0 }
+    if prc != 0 { return 1 }
+    let fmt = validate_output_format(fs_get_str(fs, "format")) catch {
+        e => return die_err(e.msg)
+    }
+    let res = AuditLedger.query(AuditFilter {
+        cluster: fs_get_str(fs, "cluster"),
+        account: fs_get_str(fs, "account"),
+        tres: fs_get_str(fs, "tres"),
+        op: fs_get_str(fs, "op"),
+        start_date: fs_get_str(fs, "startdate"),
+        end_date: fs_get_str(fs, "enddate"),
+        limit: fs_get_int(fs, "limit"),
+    }) catch {
+        e => return die_err(e.msg)
+    }
+    if res.skipped_lines > 0 {
+        Output.write_err("warn: skipped ${res.skipped_lines} malformed or unparseable audit log line(s)\n")
+    }
+    let txt = format_audit(res.entries.view_of(), fmt) catch {
+        e => return die_err(e.msg)
+    }
+    Output.write_out(txt)
+    0
+}
+
+// --- time ---
+
+fn print_time_usage() needs { Output } {
+    Output.write_out("usage: sbank time calc -t TIME
+   or: sbank time estimate -N NODES -n NTASKS -c CORES -t TIME
+   or: sbank time estimatescript -s SCRIPT [-c CLUSTER] [-r TRES] [-v]
+
+options for 'calc'
+        -t specify time in slurm time format
+
+options for 'estimate'
+        -N specify total number of node, conflicts with ntasks
+        -n specify total number of ntasks, conflicts with nodes
+        -c specify total number of cores per node
+        -t specify total time in hours
+
+options for 'estimatescript'
+        -s specify sbatch script name
+        -c specify cluster (optional, used for billing weights or cpu-per-node)
+        -r resource to estimate: cpu (default), gres/gpu, or billing
+        -v verbose output
+
+notes: for 'sbank time calc' TIME can be one of the following
+       formats (integer values only):
+           days-hours:minutes:seconds
+           days-hours:minutes
+           days-hours
+           hours:minutes:seconds
+           minutes:seconds
+           minutes
+
+notes: for 'estimate' and 'estimatescript' the value for time is
+       in hours only
+
+")
+}
+
+fn run_time(args: [str]) -> u8 needs { std.sys.Fs, Slurm, Output } {
+    let (action, rest) = split_subaction(args)
+    if action == "default" || action == "help" {
+        print_time_usage()
+        return 0
+    }
+    if action == "calc" {
+        let fs = new_flag_set("sbank time calc")
+        fs_add_str(mut fs, "time", 't', "", "specify time in slurm time format")
+        let prc = parse_cmd_flags(mut fs, rest.view_of(), false)
+        if prc == 2 { return 0 }
+        if prc != 0 { return 1 }
+        let time_str = fs_get_str(fs, "time")
+        if time_str.is_empty() {
+            return die_usage(fs, "no time specified")
+        }
+        let hours = parse_slurm_time_to_hours(time_str) catch {
+            e => return die_err(e.msg)
+        }
+        Output.write_out("$hours\n")
+        return 0
+    }
+    if action == "estimate" {
+        let fs = new_flag_set("sbank time estimate")
+        fs_add_int(mut fs, "ntasks", 'n', 0, "specify a total number of tasks, conflicts with nodes")
+        fs_add_int(mut fs, "nodes", 'N', 0, "specify a total number of nodes, conflicts with ntasks")
+        fs_add_int(mut fs, "cores", 'c', 0, "specify a total number of cores per node")
+        fs_add_int(mut fs, "time", 't', 0, "specify a total hours (Walltime)")
+        let prc = parse_cmd_flags(mut fs, rest.view_of(), false)
+        if prc == 2 { return 0 }
+        if prc != 0 { return 1 }
+        let est = estimate_cpu_hours(EstimateRequest {
+            cluster: "",
+            nodes: fs_get_int(fs, "nodes"),
+            tasks: fs_get_int(fs, "ntasks"),
+            cpus_per_task: fs_get_int(fs, "cores"),
+            hours: fs_get_int(fs, "time"),
+        }) catch {
+            e => return die_err(e.msg)
+        }
+        if !est.warning.is_empty() {
+            Output.write_err("warn: ${est.warning}\n")
+        }
+        Output.write_out("${est.hours}\n")
+        return 0
+    }
+    if action == "estimatescript" {
+        let fs = new_flag_set("sbank time estimatescript")
+        fs_add_str(mut fs, "scriptname", 's', "", "specify a slurm job script")
+        add_cluster_flag(mut fs, "")
+        add_tres_flag(mut fs, "cpu", "resource to estimate: cpu, gres/gpu, or billing")
+        fs_add_bool(mut fs, "verbose", 'v', false, "verbose output")
+        let prc = parse_cmd_flags(mut fs, rest.view_of(), false)
+        if prc == 2 { return 0 }
+        if prc != 0 { return 1 }
+        let script = fs_get_str(fs, "scriptname")
+        if script.is_empty() {
+            return die_usage(fs, "must specify job script name")
+        }
+        let est = estimate_script(script, fs_get_str(fs, "cluster"), fs_get_str(fs, "tres")) catch {
+            e => return die_err(e.msg)
+        }
+        for w in est.warnings {
+            Output.write_err("warn: $w\n")
+        }
+        if fs_get_bool(fs, "verbose") {
+            Output.write_out("Requested hours = ${format_thousands(est.hours)}\n")
+        } else {
+            Output.write_out("${est.hours}\n")
+        }
+        return 0
+    }
+    Output.write_err("warn: Unknown subcommand: '$action'\n")
+    print_time_usage()
+    1
+}
+
+// --- balance ---
+
+fn print_balance_usage() needs { Output } {
+    Output.write_out("usage: sbank balance statement [-c CLUSTER] [-b ACCOUNT] [-a ACCOUNT] [-A] [-u USER] [-U] [-s yyyy-mm-dd] [-e yyyy-mm-dd] [-r TRES] [--committed] [-F FORMAT]
+   or: sbank balance request [-c CLUSTER] [-a ACCOUNT] -t TIME [-r TRES] [-F FORMAT] [-v]
+   or: sbank balance checkscript [-c CLUSTER] -s SCRIPT [-r TRES] [-F FORMAT] [-v]
+
+options for 'statement'
+        -c:           report on cluster 'CLUSTER' (defaults to the local cluster)
+        -b:           report unformatted balance of account 'ACCOUNT'
+        -a:           report balance of account 'ACCOUNT' (defaults to all accounts of the current user)
+        -A:           report all accounts (defaults to all accounts of the current user)
+        -U:           report only the current user's balances (defaults to all users in all accounts of the current user)
+        -u:           report information for the given username, instead of the current user
+        -s:           report historical user/account usage from the DBD via 'sreport', starting from yyyy-mm-dd
+        -e:           optional historical end date yyyy-mm-dd (requires -s)
+        --committed:  include running-job commitments (TRESRunMins) and effective available balance
+        -r:           resource to report: cpu (default), gres/gpu, gres/gpu:<model>, billing, node, or license/<name>
+        -F:           output format: text (default), json, or csv
+
+options for 'request'
+        -a specify account
+        -t specify total time in hours
+        -r resource to check
+        -F output format: text, json, or csv
+        -v verbose output, including current balance, requested hours and expected balance
+
+options for 'checkscript'
+        -s specify sbatch script name
+        -r resource to check: cpu, gres/gpu, or billing
+        -F output format: text, json, or csv
+        -v verbose output, including current balance, requested hours and expected balance
+
+common options
+        -c specify cluster (defaults to the local cluster)
+
+")
+}
+
+fn finish_balance_check(res: BalanceCheckResult, fmt: str, verbose: bool) -> u8 needs { Output } {
+    for w in res.warnings {
+        Output.write_err("warn: $w\n")
+    }
+    let txt = format_balance_check(res, fmt, verbose) catch {
+        e => return die_err(e.msg)
+    }
+    Output.write_out(txt)
+    if !res.sufficient {
+        if fmt == "text" && !verbose {
+            Output.write_err("warn: The account does not have enough time to complete your request\n")
+        }
+        return 1
+    }
+    0
+}
+
+fn run_balance(args: [str]) -> u8 needs { std.sys.Fs, Slurm, HostInfo, std.sys.Clock, DebugLog, Output } {
+    let (action, rest) = split_subaction(args)
+    if action == "default" || action == "help" {
+        print_balance_usage()
+        return 0
+    }
+    if action == "statement" {
+        let fs = new_flag_set("sbank balance statement")
+        add_account_flag(mut fs, "")
+        fs_add_str(mut fs, "account2", 'b', "", "specify a slurm account for unformatted balance")
+        add_cluster_flag(mut fs, "")
+        add_user_flag(mut fs, "specify a username")
+        fs_add_str(mut fs, "startdate", 's', "", "specify a start-date yyyy-mm-dd")
+        fs_add_str(mut fs, "enddate", 'e', "", "specify an end-date yyyy-mm-dd (requires -s)")
+        add_tres_flag(mut fs, "cpu", "resource to report: cpu, gres/gpu, gres/gpu:<model>, billing, node, or license/<name>")
+        add_format_flag(mut fs)
+        fs_add_bool(mut fs, "all", 'A', false, "show all users in the account")
+        fs_add_bool(mut fs, "useronly", 'U', false, "show only the current user")
+        fs_add_bool(mut fs, "committed", 0, false, "include running-job commitments and effective available balance")
+        let prc = parse_cmd_flags(mut fs, rest.view_of(), false)
+        if prc == 2 { return 0 }
+        if prc != 0 { return 1 }
+        let fmt = validate_output_format(fs_get_str(fs, "format")) catch {
+            e => return die_err(e.msg)
+        }
+        let report = balance_statement(StatementOptions {
+            cluster: fs_get_str(fs, "cluster"),
+            account: fs_get_str(fs, "account"),
+            raw_account: fs_get_str(fs, "account2"),
+            user: fs_get_str(fs, "user"),
+            start_date: fs_get_str(fs, "startdate"),
+            end_date: fs_get_str(fs, "enddate"),
+            all: fs_get_bool(fs, "all"),
+            user_only: fs_get_bool(fs, "useronly"),
+            show_committed: fs_get_bool(fs, "committed"),
+            tres: fs_get_str(fs, "tres"),
+        }) catch {
+            e => return die_err(e.msg)
+        }
+        let txt = format_balance_report(report, fmt) catch {
+            e => return die_err(e.msg)
+        }
+        Output.write_out(txt)
+        return 0
+    }
+    if action == "request" {
+        let fs = new_flag_set("sbank balance request")
+        add_account_flag(mut fs, "")
+        add_cluster_flag(mut fs, "")
+        fs_add_int(mut fs, "time", 't', 0, "specify time in hours")
+        add_tres_flag(mut fs, "cpu", "resource to check: cpu, gres/gpu, gres/gpu:<model>, billing, node, or license/<name>")
+        add_format_flag(mut fs)
+        fs_add_bool(mut fs, "verbose", 'v', false, "verbose output, including current balance, requested hours and expected balance")
+        let prc = parse_cmd_flags(mut fs, rest.view_of(), false)
+        if prc == 2 { return 0 }
+        if prc != 0 { return 1 }
+        let fmt = validate_output_format(fs_get_str(fs, "format")) catch {
+            e => return die_err(e.msg)
+        }
+        let res = balance_request(BalanceCheckRequest {
+            cluster: fs_get_str(fs, "cluster"),
+            account: fs_get_str(fs, "account"),
+            tres: fs_get_str(fs, "tres"),
+            requested_hours: fs_get_int(fs, "time"),
+        }) catch {
+            e => return die_err(e.msg)
+        }
+        return finish_balance_check(res, fmt, fs_get_bool(fs, "verbose"))
+    }
+    if action == "checkscript" {
+        let fs = new_flag_set("sbank balance checkscript")
+        fs_add_str(mut fs, "scriptname", 's', "", "specify a slurm job script")
+        add_cluster_flag(mut fs, "")
+        add_tres_flag(mut fs, "cpu", "resource to check: cpu, gres/gpu, gres/gpu:<model>, or billing")
+        add_format_flag(mut fs)
+        fs_add_bool(mut fs, "verbose", 'v', false, "verbose output, including current balance, requested hours and expected balance")
+        let prc = parse_cmd_flags(mut fs, rest.view_of(), false)
+        if prc == 2 { return 0 }
+        if prc != 0 { return 1 }
+        let fmt = validate_output_format(fs_get_str(fs, "format")) catch {
+            e => return die_err(e.msg)
+        }
+        let res = balance_check_script(
+            fs_get_str(fs, "scriptname"),
+            fs_get_str(fs, "cluster"),
+            fs_get_str(fs, "tres"),
+        ) catch {
+            e => return die_err(e.msg)
+        }
+        return finish_balance_check(res, fmt, fs_get_bool(fs, "verbose"))
+    }
+    Output.write_err("warn: Unknown subcommand: '$action'\n")
+    print_balance_usage()
+    1
+}
+
+// --- cluster ---
+
+fn print_cluster_usage() needs { Output } {
+    Output.write_out("usage: sbank cluster list [-a] [-F FORMAT]
+   or: sbank cluster cpupernode [-m] [-c CLUSTER]
+   or: sbank cluster create -c CLUSTER
+   or: sbank cluster delete -c CLUSTER
+   or: sbank cluster cpuhrs [-c CLUSTER] [-F FORMAT]
+   or: sbank cluster weights [-c CLUSTER] [-p PARTITION] [-F FORMAT]
+
+")
+}
+
+fn run_cluster(args: [str]) -> u8 needs { Slurm, Output } {
+    let (action, rest) = split_subaction(args)
+    if action == "default" || action == "help" {
+        print_cluster_usage()
+        return 0
+    }
+    if action == "list" {
+        let fs = new_flag_set("sbank cluster list")
+        fs_add_bool(mut fs, "all", 'a', false, "show all clusters")
+        add_format_flag(mut fs)
+        let prc = parse_cmd_flags(mut fs, rest.view_of(), false)
+        if prc == 2 { return 0 }
+        if prc != 0 { return 1 }
+        let fmt = validate_output_format(fs_get_str(fs, "format")) catch {
+            e => return die_err(e.msg)
+        }
+        let clusters: Vec<str> = if fs_get_bool(fs, "all") {
+            cluster_list_all() catch { e => return die_err(e.msg) }
+        } else {
+            let c = cluster_local() catch { e => return die_err(e.msg) }
+            [move c]
+        }
+        let txt = format_cluster_list(clusters.view_of(), fmt) catch { e => return die_err(e.msg) }
+        Output.write_out(txt)
+        return 0
+    }
+    if action == "create" {
+        let fs = new_flag_set("sbank cluster create")
+        add_cluster_flag(mut fs, "")
+        let prc = parse_cmd_flags(mut fs, rest.view_of(), false)
+        if prc == 2 { return 0 }
+        if prc != 0 { return 1 }
+        cluster_create(fs_get_str(fs, "cluster")) catch { e => return die_err(e.msg) }
+        return 0
+    }
+    if action == "delete" {
+        let fs = new_flag_set("sbank cluster delete")
+        add_cluster_flag(mut fs, "")
+        let prc = parse_cmd_flags(mut fs, rest.view_of(), false)
+        if prc == 2 { return 0 }
+        if prc != 0 { return 1 }
+        cluster_delete(fs_get_str(fs, "cluster")) catch { e => return die_err(e.msg) }
+        return 0
+    }
+    if action == "cpupernode" {
+        let fs = new_flag_set("sbank cluster cpupernode")
+        fs_add_bool(mut fs, "min", 'm', false, "return lowest value of cpu per node")
+        add_cluster_flag(mut fs, "")
+        let prc = parse_cmd_flags(mut fs, rest.view_of(), false)
+        if prc == 2 { return 0 }
+        if prc != 0 { return 1 }
+        let cpus = cluster_cpu_per_node(fs_get_str(fs, "cluster"), fs_get_bool(fs, "min")) catch {
+            e => return die_err(e.msg)
+        }
+        Output.write_out("$cpus\n")
+        return 0
+    }
+    if action == "cpuhrs" {
+        let fs = new_flag_set("sbank cluster cpuhrs")
+        add_cluster_flag(mut fs, "")
+        add_format_flag(mut fs)
+        let prc = parse_cmd_flags(mut fs, rest.view_of(), false)
+        if prc == 2 { return 0 }
+        if prc != 0 { return 1 }
+        let c = fs_get_str(fs, "cluster")
+        if c.is_empty() {
+            c = cluster_local() catch {
+                BankError { .. } => return die_err("no cluster specified, and unable to determine local cluster")
+            }
+            if c.is_empty() {
+                return die_err("no cluster specified, and unable to determine local cluster")
+            }
+        }
+        let fmt = validate_output_format(fs_get_str(fs, "format")) catch {
+            e => return die_err(e.msg)
+        }
+        let all_rows: Vec<ClusterCapacityRow> = []
+        let intervals: Vec<str> = ["year", "month", "week", "day"]
+        for iv in intervals {
+            let rows = cluster_capacity(c, "", iv) catch { e => return die_err(e.msg) }
+            for r in rows {
+                all_rows.push(r.clone())
+            }
+        }
+        let txt = format_cluster_capacity(all_rows.view_of(), "hours", fmt) catch { e => return die_err(e.msg) }
+        Output.write_out(txt)
+        return 0
+    }
+    if action == "weights" {
+        let fs = new_flag_set("sbank cluster weights")
+        add_cluster_flag(mut fs, "")
+        fs_add_str(mut fs, "partition", 'p', "", "specify a partition")
+        add_format_flag(mut fs)
+        let prc = parse_cmd_flags(mut fs, rest.view_of(), false)
+        if prc == 2 { return 0 }
+        if prc != 0 { return 1 }
+        let fmt = validate_output_format(fs_get_str(fs, "format")) catch { e => return die_err(e.msg) }
+        let rows = cluster_billing_weights(fs_get_str(fs, "cluster"), fs_get_str(fs, "partition")) catch {
+            e => return die_err(e.msg)
+        }
+        let txt = format_billing_weights(rows.view_of(), fmt) catch { e => return die_err(e.msg) }
+        Output.write_out(txt)
+        return 0
+    }
+    Output.write_err("warn: Unknown subcommand: '$action'\n")
+    print_cluster_usage()
+    1
+}
+
+// --- project ---
+
+fn print_project_usage() needs { Output } {
+    Output.write_out("usage: sbank project create -c CLUSTER -a ACCOUNT [--parent PARENT] [--org ORG] [--desc TEXT] [--qos QOS] [--defaultqos QOS] [--fairshare N]
+   or: sbank project modify -c CLUSTER -a ACCOUNT [--parent PARENT] [--org ORG] [--desc TEXT] [--qos QOS] [--defaultqos QOS] [--fairshare N] [--maxjobs N] [--maxsubmit N] [--grptres SPEC]
+   or: sbank project delete -c CLUSTER -a ACCOUNT [--parent PARENT]
+   or: sbank project list [-c CLUSTER] [-v] [-F FORMAT]
+   or: sbank project useradd -c CLUSTER -a ACCOUNT -u USER [-s] [--partition PART] [--qos QOS] [--fairshare N] [--maxtresmins SPEC]
+   or: sbank project userdel -c CLUSTER -a ACCOUNT -u USER
+   or: sbank project expire -c CLUSTER -a ACCOUNT [-r TRES|all] [--reason TEXT]
+   or: sbank project suspend -c CLUSTER -a ACCOUNT [--reason TEXT]
+   or: sbank project resume -c CLUSTER -a ACCOUNT [--reason TEXT]
+   or: sbank project coordinator add -a ACCOUNT -u USER
+   or: sbank project coordinator del -a ACCOUNT -u USER
+   or: sbank project coordinator list [-a ACCOUNT] [-F FORMAT]
+
+")
+}
+
+fn run_project_coordinator(args: [str]) -> u8 needs { Slurm, Output } {
+    let (sub, rest) = split_subaction(args)
+    if sub == "default" || sub == "help" {
+        print_project_usage()
+        return 0
+    }
+    if sub == "add" {
+        let fs = new_flag_set("sbank project coordinator add")
+        add_account_flag(mut fs, "")
+        add_user_flag(mut fs, "")
+        let prc = parse_cmd_flags(mut fs, rest.view_of(), false)
+        if prc == 2 { return 0 }
+        if prc != 0 { return 1 }
+        project_coordinator_add(fs_get_str(fs, "account"), fs_get_str(fs, "user")) catch {
+            e => return die_err(e.msg)
+        }
+        return 0
+    }
+    if sub == "del" || sub == "delete" {
+        let fs = new_flag_set("sbank project coordinator del")
+        add_account_flag(mut fs, "")
+        add_user_flag(mut fs, "")
+        let prc = parse_cmd_flags(mut fs, rest.view_of(), false)
+        if prc == 2 { return 0 }
+        if prc != 0 { return 1 }
+        project_coordinator_del(fs_get_str(fs, "account"), fs_get_str(fs, "user")) catch {
+            e => return die_err(e.msg)
+        }
+        return 0
+    }
+    if sub == "list" {
+        let fs = new_flag_set("sbank project coordinator list")
+        add_account_flag(mut fs, "optional slurm account filter")
+        add_format_flag(mut fs)
+        let prc = parse_cmd_flags(mut fs, rest.view_of(), false)
+        if prc == 2 { return 0 }
+        if prc != 0 { return 1 }
+        let fmt = validate_output_format(fs_get_str(fs, "format")) catch { e => return die_err(e.msg) }
+        let rows = project_coordinators(fs_get_str(fs, "account")) catch { e => return die_err(e.msg) }
+        let txt = format_coordinators(rows.view_of(), fmt) catch { e => return die_err(e.msg) }
+        Output.write_out(txt)
+        return 0
+    }
+    Output.write_err("warn: Unknown subcommand: '$sub'\n")
+    print_project_usage()
+    1
+}
+
+fn run_project(args: [str]) -> u8 needs { Slurm, Locker, AuditLedger, std.sys.Clock, HostInfo, Output } {
+    let (action, rest) = split_subaction(args)
+    if action == "default" || action == "help" {
+        print_project_usage()
+        return 0
+    }
+    if action == "create" {
+        let fs = new_flag_set("sbank project create")
+        add_account_flag(mut fs, "")
+        add_cluster_flag(mut fs, "")
+        fs_add_str(mut fs, "parent", 0, "", "parent account (default: root)")
+        fs_add_str(mut fs, "org", 0, "", "organization metadata")
+        fs_add_str(mut fs, "desc", 0, "", "account description")
+        fs_add_str(mut fs, "qos", 0, "", "allowed QOS list")
+        fs_add_str(mut fs, "defaultqos", 0, "", "default QOS")
+        fs_add_str(mut fs, "fairshare", 0, "", "fairshare weight or 'parent'")
+        let prc = parse_cmd_flags(mut fs, rest.view_of(), false)
+        if prc == 2 { return 0 }
+        if prc != 0 { return 1 }
+        project_create(ProjectCreateOptions {
+            cluster: fs_get_str(fs, "cluster"),
+            account: fs_get_str(fs, "account"),
+            parent: fs_get_str(fs, "parent"),
+            org: fs_get_str(fs, "org"),
+            description: fs_get_str(fs, "desc"),
+            qos: fs_get_str(fs, "qos"),
+            default_qos: fs_get_str(fs, "defaultqos"),
+            fairshare: fs_get_str(fs, "fairshare"),
+        }) catch {
+            e => return die_err(e.msg)
+        }
+        return 0
+    }
+    if action == "modify" {
+        let fs = new_flag_set("sbank project modify")
+        add_account_flag(mut fs, "")
+        add_cluster_flag(mut fs, "")
+        fs_add_str(mut fs, "parent", 0, "", "new parent account")
+        fs_add_str(mut fs, "org", 0, "", "organization metadata")
+        fs_add_str(mut fs, "desc", 0, "", "account description")
+        fs_add_str(mut fs, "qos", 0, "", "allowed QOS list")
+        fs_add_str(mut fs, "defaultqos", 0, "", "default QOS")
+        fs_add_str(mut fs, "fairshare", 0, "", "fairshare weight or 'parent'")
+        fs_add_str(mut fs, "maxjobs", 0, "", "MaxJobs limit (or -1 to clear)")
+        fs_add_str(mut fs, "maxsubmit", 0, "", "MaxSubmitJobs limit (or -1 to clear)")
+        fs_add_str(mut fs, "grptres", 0, "", "GrpTRES concurrent limit spec (e.g. cpu=64,gres/gpu=4)")
+        let prc = parse_cmd_flags(mut fs, rest.view_of(), false)
+        if prc == 2 { return 0 }
+        if prc != 0 { return 1 }
+        project_modify(ProjectModifyOptions {
+            cluster: fs_get_str(fs, "cluster"),
+            account: fs_get_str(fs, "account"),
+            parent: fs_get_str(fs, "parent"),
+            org: fs_get_str(fs, "org"),
+            description: fs_get_str(fs, "desc"),
+            qos: fs_get_str(fs, "qos"),
+            default_qos: fs_get_str(fs, "defaultqos"),
+            fairshare: fs_get_str(fs, "fairshare"),
+            max_jobs: fs_get_str(fs, "maxjobs"),
+            max_submit_jobs: fs_get_str(fs, "maxsubmit"),
+            grp_tres: fs_get_str(fs, "grptres"),
+        }) catch {
+            e => return die_err(e.msg)
+        }
+        return 0
+    }
+    if action == "delete" {
+        let fs = new_flag_set("sbank project delete")
+        add_account_flag(mut fs, "")
+        add_cluster_flag(mut fs, "")
+        fs_add_str(mut fs, "parent", 0, "", "parent account (default: root)")
+        let prc = parse_cmd_flags(mut fs, rest.view_of(), false)
+        if prc == 2 { return 0 }
+        if prc != 0 { return 1 }
+        project_delete(fs_get_str(fs, "cluster"), fs_get_str(fs, "account"), fs_get_str(fs, "parent")) catch {
+            e => return die_err(e.msg)
+        }
+        return 0
+    }
+    if action == "list" {
+        let fs = new_flag_set("sbank project list")
+        add_cluster_flag(mut fs, "")
+        fs_add_bool(mut fs, "verbose", 'v', false, "verbose output")
+        add_format_flag(mut fs)
+        let prc = parse_cmd_flags(mut fs, rest.view_of(), false)
+        if prc == 2 { return 0 }
+        if prc != 0 { return 1 }
+        let fmt = validate_output_format(fs_get_str(fs, "format")) catch { e => return die_err(e.msg) }
+        let res = project_list(fs_get_str(fs, "cluster"), fs_get_bool(fs, "verbose"), fmt != "text") catch {
+            e => return die_err(e.msg)
+        }
+        let txt = format_projects(res.rows.view_of(), res.raw_text, fmt) catch { e => return die_err(e.msg) }
+        Output.write_out(txt)
+        return 0
+    }
+    if action == "useradd" {
+        let fs = new_flag_set("sbank project useradd")
+        add_account_flag(mut fs, "")
+        add_cluster_flag(mut fs, "")
+        add_user_flag(mut fs, "")
+        fs_add_bool(mut fs, "setdefault", 's', true, "toggle setting it as the DefaultAccount for the user")
+        fs_add_str(mut fs, "partition", 0, "", "optional partition scope")
+        fs_add_str(mut fs, "qos", 0, "", "allowed QOS list")
+        fs_add_str(mut fs, "fairshare", 0, "", "fairshare weight or 'parent'")
+        fs_add_str(mut fs, "maxtresmins", 0, "", "per-user MaxTRESMins spec")
+        let prc = parse_cmd_flags(mut fs, rest.view_of(), false)
+        if prc == 2 { return 0 }
+        if prc != 0 { return 1 }
+        project_user_add(ProjectUserAddOptions {
+            cluster: fs_get_str(fs, "cluster"),
+            account: fs_get_str(fs, "account"),
+            username: fs_get_str(fs, "user"),
+            set_default: fs_get_bool(fs, "setdefault"),
+            partition: fs_get_str(fs, "partition"),
+            qos: fs_get_str(fs, "qos"),
+            fairshare: fs_get_str(fs, "fairshare"),
+            max_tres_mins: fs_get_str(fs, "maxtresmins"),
+        }) catch {
+            e => return die_err(e.msg)
+        }
+        return 0
+    }
+    if action == "userdel" {
+        let fs = new_flag_set("sbank project userdel")
+        add_account_flag(mut fs, "")
+        add_cluster_flag(mut fs, "")
+        add_user_flag(mut fs, "")
+        let prc = parse_cmd_flags(mut fs, rest.view_of(), false)
+        if prc == 2 { return 0 }
+        if prc != 0 { return 1 }
+        project_user_del(fs_get_str(fs, "cluster"), fs_get_str(fs, "account"), fs_get_str(fs, "user")) catch {
+            e => return die_err(e.msg)
+        }
+        return 0
+    }
+    if action == "expire" {
+        let fs = new_flag_set("sbank project expire")
+        add_account_flag(mut fs, "")
+        add_cluster_flag(mut fs, "")
+        add_tres_flag(mut fs, "cpu", "resource to expire: cpu, gres/gpu, gres/gpu:<model>, billing, node, license/<name>, or all")
+        add_reason_flag(mut fs)
+        let prc = parse_cmd_flags(mut fs, rest.view_of(), false)
+        if prc == 2 { return 0 }
+        if prc != 0 { return 1 }
+        project_expire(
+            fs_get_str(fs, "cluster"),
+            fs_get_str(fs, "account"),
+            fs_get_str(fs, "tres"),
+            fs_get_str(fs, "reason"),
+        ) catch {
+            e => return die_err(e.msg)
+        }
+        return 0
+    }
+    if action == "suspend" {
+        let fs = new_flag_set("sbank project suspend")
+        add_account_flag(mut fs, "")
+        add_cluster_flag(mut fs, "")
+        add_reason_flag(mut fs)
+        let prc = parse_cmd_flags(mut fs, rest.view_of(), false)
+        if prc == 2 { return 0 }
+        if prc != 0 { return 1 }
+        project_suspend(fs_get_str(fs, "cluster"), fs_get_str(fs, "account"), fs_get_str(fs, "reason")) catch {
+            e => return die_err(e.msg)
+        }
+        return 0
+    }
+    if action == "resume" {
+        let fs = new_flag_set("sbank project resume")
+        add_account_flag(mut fs, "")
+        add_cluster_flag(mut fs, "")
+        add_reason_flag(mut fs)
+        let prc = parse_cmd_flags(mut fs, rest.view_of(), false)
+        if prc == 2 { return 0 }
+        if prc != 0 { return 1 }
+        project_resume(fs_get_str(fs, "cluster"), fs_get_str(fs, "account"), fs_get_str(fs, "reason")) catch {
+            e => return die_err(e.msg)
+        }
+        return 0
+    }
+    if action == "coordinator" {
+        return run_project_coordinator(rest.view_of())
+    }
+    Output.write_err("warn: Unknown subcommand: '$action'\n")
+    print_project_usage()
+    1
+}
+
+// --- user ---
+
+fn print_user_usage() needs { Output } {
+    Output.write_out("usage: sbank user create -c CLUSTER -a ACCOUNT -u USER [--defaultaccount ACCT] [--adminlevel LEVEL] [--qos QOS] [--fairshare N]
+   or: sbank user delete -c CLUSTER -u USER [-a ACCOUNT]
+   or: sbank user modify -c CLUSTER -u USER [-a ACCOUNT] [--defaultaccount ACCT] [--adminlevel LEVEL] [--qos QOS] [--defaultqos QOS] [--fairshare N] [--maxjobs N] [--maxsubmit N] [--maxtresmins SPEC]
+   or: sbank user list [-c CLUSTER] [-a ACCOUNT] [-u USER] [-v] [-F FORMAT]
+   or: sbank user account [-c CLUSTER] [-u USER] [-v] [-F FORMAT]
+
+")
+}
+
+fn run_user(args: [str]) -> u8 needs { Slurm, HostInfo, Output } {
+    let (action, rest) = split_subaction(args)
+    if action == "default" || action == "help" {
+        print_user_usage()
+        return 0
+    }
+    if action == "create" {
+        let fs = new_flag_set("sbank user create")
+        add_account_flag(mut fs, "")
+        add_cluster_flag(mut fs, "")
+        add_user_flag(mut fs, "")
+        fs_add_str(mut fs, "defaultaccount", 0, "", "default account")
+        fs_add_str(mut fs, "adminlevel", 0, "", "admin level: None, Operator, or Administrator")
+        fs_add_str(mut fs, "qos", 0, "", "allowed QOS list")
+        fs_add_str(mut fs, "fairshare", 0, "", "fairshare weight or 'parent'")
+        let prc = parse_cmd_flags(mut fs, rest.view_of(), false)
+        if prc == 2 { return 0 }
+        if prc != 0 { return 1 }
+        user_create(UserCreateOptions {
+            cluster: fs_get_str(fs, "cluster"),
+            account: fs_get_str(fs, "account"),
+            username: fs_get_str(fs, "user"),
+            default_account: fs_get_str(fs, "defaultaccount"),
+            admin_level: fs_get_str(fs, "adminlevel"),
+            qos: fs_get_str(fs, "qos"),
+            fairshare: fs_get_str(fs, "fairshare"),
+        }) catch {
+            e => return die_err(e.msg)
+        }
+        return 0
+    }
+    if action == "delete" {
+        let fs = new_flag_set("sbank user delete")
+        add_cluster_flag(mut fs, "")
+        add_user_flag(mut fs, "")
+        add_account_flag(mut fs, "optional account scope")
+        let prc = parse_cmd_flags(mut fs, rest.view_of(), false)
+        if prc == 2 { return 0 }
+        if prc != 0 { return 1 }
+        user_delete(fs_get_str(fs, "cluster"), fs_get_str(fs, "account"), fs_get_str(fs, "user")) catch {
+            e => return die_err(e.msg)
+        }
+        return 0
+    }
+    if action == "modify" {
+        let fs = new_flag_set("sbank user modify")
+        add_cluster_flag(mut fs, "")
+        add_user_flag(mut fs, "")
+        add_account_flag(mut fs, "optional account scope")
+        fs_add_str(mut fs, "defaultaccount", 0, "", "default account")
+        fs_add_str(mut fs, "adminlevel", 0, "", "admin level: None, Operator, or Administrator")
+        fs_add_str(mut fs, "qos", 0, "", "allowed QOS list")
+        fs_add_str(mut fs, "defaultqos", 0, "", "default QOS")
+        fs_add_str(mut fs, "fairshare", 0, "", "fairshare weight or 'parent'")
+        fs_add_str(mut fs, "maxjobs", 0, "", "MaxJobs limit (or -1 to clear)")
+        fs_add_str(mut fs, "maxsubmit", 0, "", "MaxSubmitJobs limit (or -1 to clear)")
+        fs_add_str(mut fs, "maxtresmins", 0, "", "per-user MaxTRESMins spec")
+        let prc = parse_cmd_flags(mut fs, rest.view_of(), false)
+        if prc == 2 { return 0 }
+        if prc != 0 { return 1 }
+        user_modify(UserModifyOptions {
+            cluster: fs_get_str(fs, "cluster"),
+            account: fs_get_str(fs, "account"),
+            username: fs_get_str(fs, "user"),
+            default_account: fs_get_str(fs, "defaultaccount"),
+            admin_level: fs_get_str(fs, "adminlevel"),
+            qos: fs_get_str(fs, "qos"),
+            default_qos: fs_get_str(fs, "defaultqos"),
+            fairshare: fs_get_str(fs, "fairshare"),
+            max_jobs: fs_get_str(fs, "maxjobs"),
+            max_submit_jobs: fs_get_str(fs, "maxsubmit"),
+            max_tres_mins: fs_get_str(fs, "maxtresmins"),
+        }) catch {
+            e => return die_err(e.msg)
+        }
+        return 0
+    }
+    if action == "list" {
+        let fs = new_flag_set("sbank user list")
+        add_account_flag(mut fs, "")
+        add_cluster_flag(mut fs, "")
+        add_user_flag(mut fs, "")
+        fs_add_bool(mut fs, "verbose", 'v', false, "verbose output")
+        add_format_flag(mut fs)
+        let prc = parse_cmd_flags(mut fs, rest.view_of(), false)
+        if prc == 2 { return 0 }
+        if prc != 0 { return 1 }
+        let fmt = validate_output_format(fs_get_str(fs, "format")) catch { e => return die_err(e.msg) }
+        let res = user_list(
+            fs_get_str(fs, "cluster"),
+            fs_get_str(fs, "account"),
+            fs_get_str(fs, "user"),
+            fs_get_bool(fs, "verbose"),
+            fmt != "text",
+        ) catch {
+            e => return die_err(e.msg)
+        }
+        let txt = format_users(res.rows.view_of(), res.raw_text, fmt) catch { e => return die_err(e.msg) }
+        Output.write_out(txt)
+        return 0
+    }
+    if action == "account" {
+        let fs = new_flag_set("sbank user account")
+        add_cluster_flag(mut fs, "")
+        add_user_flag(mut fs, "")
+        fs_add_bool(mut fs, "verbose", 'v', false, "verbose output")
+        add_format_flag(mut fs)
+        let prc = parse_cmd_flags(mut fs, rest.view_of(), false)
+        if prc == 2 { return 0 }
+        if prc != 0 { return 1 }
+        let fmt = validate_output_format(fs_get_str(fs, "format")) catch { e => return die_err(e.msg) }
+        let res = user_account(
+            fs_get_str(fs, "cluster"),
+            fs_get_str(fs, "user"),
+            fs_get_bool(fs, "verbose") && fmt == "text",
+        ) catch {
+            e => return die_err(e.msg)
+        }
+        let txt = format_user_account(res, fmt) catch { e => return die_err(e.msg) }
+        Output.write_out(txt)
+        return 0
+    }
+    Output.write_err("warn: Unknown subcommand: '$action'\n")
+    print_user_usage()
+    1
+}
+
+// --- submit ---
+
+fn print_submit_usage() needs { Output } {
+    Output.write_out("usage: sbank submit -s SCRIPT
+
+")
+}
+
+fn run_submit(args: [str]) -> u8 needs { std.sys.Fs, Slurm, HostInfo, std.sys.Clock, DebugLog, Output } {
+    let (action, rest) = split_subaction(args)
+    if action == "help" {
+        print_submit_usage()
+        return 0
+    }
+    if action != "default" && action != "submit" {
+        Output.write_err("warn: Unknown subcommand: '$action'\n")
+        print_submit_usage()
+        return 1
+    }
+    let fs = new_flag_set("sbank submit")
+    fs_add_str(mut fs, "scriptname", 's', "", "specify a slurm job script")
+    let prc = parse_cmd_flags(mut fs, rest.view_of(), false)
+    if prc == 2 { return 0 }
+    if prc != 0 { return 1 }
+    submit_job(fs_get_str(fs, "scriptname")) catch {
+        e => return die_err(e.msg)
+    }
+    0
+}
+
+// --- refund ---
+
+fn print_refund_usage() needs { Output } {
+    Output.write_out("usage: sbank refund job [-c CLUSTER] [-a ACCOUNT] -j JOBID [-r TRES] [--reason TEXT] [--force]
+
+")
+}
+
+fn run_refund(args: [str]) -> u8 needs { Slurm, Locker, AuditLedger, std.sys.Clock, HostInfo, DebugLog, Output } {
+    let (action, rest) = split_subaction(args)
+    if action == "default" || action == "help" {
+        print_refund_usage()
+        return 0
+    }
+    if action == "job" {
+        let fs = new_flag_set("sbank refund job")
+        fs_add_str(mut fs, "jobid", 'j', "0", "specify a jobid")
+        add_account_flag(mut fs, "")
+        add_cluster_flag(mut fs, "")
+        add_tres_flag(mut fs, "cpu", "resource to refund: cpu, gres/gpu, gres/gpu:<model>, billing, node, or license/<name>")
+        add_reason_flag(mut fs)
+        fs_add_bool(mut fs, "force", 0, false, "override duplicate refund check")
+        let prc = parse_cmd_flags(mut fs, rest.view_of(), false)
+        if prc == 2 { return 0 }
+        if prc != 0 { return 1 }
+        let job_str = fs_get_str(fs, "jobid")
+        let job_id = std.num.parse_i64(job_str) catch {
+            std.Malformed { .. } => return die_usage(fs, "invalid jobid: $job_str")
+            std.Overflow { .. } => return die_usage(fs, "invalid jobid: $job_str")
+        }
+        refund_job(
+            fs_get_str(fs, "cluster"),
+            fs_get_str(fs, "account"),
+            job_id,
+            fs_get_str(fs, "tres"),
+            fs_get_str(fs, "reason"),
+            fs_get_bool(fs, "force"),
+        ) catch {
+            e => return die_err(e.msg)
+        }
+        return 0
+    }
+    Output.write_err("warn: Unknown subcommand: '$action'\n")
+    print_refund_usage()
+    1
+}
+
+pub fn dispatch_subcommand(subcmd: str, rest: [str]) -> u8 needs { std.sys.Fs, Slurm, Locker, AuditLedger, std.sys.Clock, HostInfo, DebugLog, Output } {
+    if subcmd == "version" { return run_version(rest) }
+    if subcmd == "time" { return run_time(rest) }
+    if subcmd == "deposit" { return run_deposit(rest) }
+    if subcmd == "deduct" { return run_deduct(rest) }
+    if subcmd == "transfer" { return run_transfer(rest) }
+    if subcmd == "audit" { return run_audit(rest) }
+    if subcmd == "balance" { return run_balance(rest) }
+    if subcmd == "cluster" { return run_cluster(rest) }
+    if subcmd == "project" { return run_project(rest) }
+    if subcmd == "user" { return run_user(rest) }
+    if subcmd == "submit" { return run_submit(rest) }
+    if subcmd == "refund" { return run_refund(rest) }
+    print_top_usage()
+    1
+}
+
+pub struct ParsedRoot {
+    pub exit_code: u8,
+    pub done: bool,
+    pub debug: bool,
+    pub subcmd: str,
+    pub rest: Vec<str>,
+}
+
+pub fn parse_root_args(args: [str]) -> ParsedRoot needs { Output } {
+    if args.is_empty() {
+        print_top_usage()
+        return ParsedRoot { exit_code: 1, done: true, debug: false, subcmd: "", rest: [] }
+    }
+    let root = new_flag_set("sbank")
+    fs_add_bool(mut root, "debug", 'd', false, "enable debug mode")
+    fs_parse(mut root, args, true) catch {
+        HelpRequested {} => {
+            Output.write_err(fs_format_help(root))
+            return ParsedRoot { exit_code: 0, done: true, debug: false, subcmd: "", rest: [] }
+        }
+        UsageError { msg } => {
+            let _ = die_err(msg)
+            return ParsedRoot { exit_code: 1, done: true, debug: false, subcmd: "", rest: [] }
+        }
+    }
+    if root.args.is_empty() {
+        print_top_usage()
+        return ParsedRoot { exit_code: 1, done: true, debug: false, subcmd: "", rest: [] }
+    }
+    let subcmd = root.args[0].clone()
+    let rest: Vec<str> = []
+    for i in 1..root.args.len() {
+        rest.push(root.args[i].clone())
+    }
+    ParsedRoot {
+        exit_code: 0,
+        done: false,
+        debug: fs_get_bool(root, "debug"),
+        subcmd: move subcmd,
+        rest: move rest,
+    }
+}

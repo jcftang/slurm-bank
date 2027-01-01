@@ -4,8 +4,8 @@ shopt -s nullglob
 shopt -s globstar
 cd "$(dirname "$0")/.."
 
-go vet ./...
-test -z "$(gofmt -l cmd internal)"
+blood check
+blood lint
 
 shell_files=(src/sbank.bash_completion t/*.sh .ci/**/*.sh wvtest.sh)
 bash_files=()

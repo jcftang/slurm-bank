@@ -6,7 +6,7 @@
 Name:           slurm-bank
 Version:        1.5.0
 Release:        1%{?dist}
-Summary:        SLURM Bank, a collection of wrapper scripts to do banking
+Summary:        SLURM Bank, resource allocation banking for Slurm
 
 Group:          System
 License:        GPLv2
@@ -14,19 +14,19 @@ URL:            http://www.tchpc.tcd.ie/
 Source0:        slurm-bank-%{version}.tar.gz
 BuildRoot:      %{_tmppath}/%{name}-%{version}-%{release}-root-%(%{__id_u} -n)
 
-BuildRequires:  golang >= 1.22, perl, make, which
+BuildRequires:  clang >= 16, perl, make, which
 Requires:       slurm >= 2.2.0
 
 %define path_settings HTMLDIR=%{_docdir}/%{name}-%{version}/html
 
 %description
-SLURM Bank, a collection of wrapper scripts for implementing full
-resource allocation to replace Maui and GOLD.
+SLURM Bank implements resource allocation banking for Slurm to replace
+Maui and GOLD.
 
-With the scripts we are able to provide a simple banking system where we
-can deposit hours to an account. Users are associated to these accounts
-from which they can use to run jobs. If users do not have an account or
-if they do not have hours in their account then they cannot run jobs.
+With sbank you can deposit, deduct, transfer, refund, and expire CPU,
+GPU, billing, and other TRES hours on Slurm accounts, inspect live and
+historical balances, manage projects and users, and record banking
+mutations in an append-only audit ledger.
 
 %prep
 %setup -q

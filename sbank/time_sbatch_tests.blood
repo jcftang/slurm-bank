@@ -1,0 +1,52 @@
+test "slurm_time_all_six_formats" {
+    assert parse_slurm_time_to_seconds("1-02:03:04")? == 93784
+    assert parse_slurm_time_to_seconds("1-02:03")? == 93780
+    assert parse_slurm_time_to_seconds("2-04")? == 187200
+    assert parse_slurm_time_to_seconds("02:30:00")? == 9000
+    assert parse_slurm_time_to_seconds("30:15")? == 1815
+    assert parse_slurm_time_to_seconds("90")? == 5400
+
+    assert parse_slurm_time_to_hours("00:05:00")? == 1
+    assert parse_slurm_time_to_hours("01:30:00")? == 2
+    assert parse_slurm_time_to_hours("02:00:00")? == 2
+    assert (try parse_slurm_time_to_hours("bad")).is_err()
+    assert (try parse_slurm_time_to_hours("1-2-3")).is_err()
+    assert (try parse_slurm_time_to_hours("999999999999999-00")).is_err()
+}
+
+test "sbatch_quote_aware_and_body_cutoff" {
+    let script = "#!/bin/bash\n#SBATCH --time=02:00:00 --comment=\"foo -N 4\" # inline -n 99\n#SBATCH -n 8 -c 2 -A 'acct-1'\n#SBATCH --gres=gpu:a100:2\n\necho body\n#SBATCH -n 999\n"
+    let d = parse_sbatch_str(script)
+    assert d.walltime == "02:00:00"
+    assert d.nodes == ""
+    assert d.tasks == "8"
+    assert d.cpus == "2"
+    assert d.account == "acct-1"
+    assert d.gpus == 2
+    assert d.gpus_scope == "node"
+}
+
+test "sbatch_gpu_count_and_effective_gpus" {
+    assert parse_sbatch_gpu_count("gres", "gpu") == 1
+    assert parse_sbatch_gpu_count("gres", "gpu:a100") == 1
+    assert parse_sbatch_gpu_count("gres", "gpu:a100:4") == 4
+    assert parse_sbatch_gpu_count("gpus", "a100:2,v100:1") == 3
+
+    let d_node = SbatchDirectives {
+        walltime: "03:00:00", tasks: "", cpus: "", nodes: "4",
+        account: "a", partition: "", gpus: 2, gpus_scope: "node",
+    }
+    assert effective_script_gpus(d_node)? == 8
+
+    let d_task = SbatchDirectives {
+        walltime: "01:00:00", tasks: "3", cpus: "", nodes: "",
+        account: "a", partition: "", gpus: 2, gpus_scope: "task",
+    }
+    assert effective_script_gpus(d_task)? == 6
+
+    let d_total = SbatchDirectives {
+        walltime: "01:00:00", tasks: "3", cpus: "", nodes: "4",
+        account: "a", partition: "", gpus: 2, gpus_scope: "total",
+    }
+    assert effective_script_gpus(d_total)? == 2
+}

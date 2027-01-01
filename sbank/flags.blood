@@ -1,0 +1,260 @@
+@derive(std.Eq, Copy)
+pub enum FlagKind {
+    Str,
+    Int,
+    Bool,
+}
+
+pub struct FlagDef {
+    pub long: str,
+    pub short: u8,
+    pub kind: FlagKind,
+    pub desc: str,
+    pub str_val: str,
+    pub int_val: i64,
+    pub bool_val: bool,
+    pub def_bool: bool,
+}
+
+pub struct FlagSet {
+    pub parent: str,
+    pub defs: Vec<FlagDef>,
+    pub args: Vec<str>,
+}
+
+pub fn new_flag_set(parent: str) -> FlagSet {
+    FlagSet { parent: parent.clone(), defs: [], args: [] }
+}
+
+pub fn fs_add_str(mut fs: FlagSet, long: str, short: u8, def: str, desc: str) {
+    fs.defs.push(FlagDef {
+        long: long.clone(),
+        short: short,
+        kind: .Str,
+        desc: desc.clone(),
+        str_val: def.clone(),
+        int_val: 0,
+        bool_val: false,
+        def_bool: false,
+    })
+}
+
+pub fn fs_add_int(mut fs: FlagSet, long: str, short: u8, def: i64, desc: str) {
+    fs.defs.push(FlagDef {
+        long: long.clone(),
+        short: short,
+        kind: .Int,
+        desc: desc.clone(),
+        str_val: "",
+        int_val: def,
+        bool_val: false,
+        def_bool: false,
+    })
+}
+
+pub fn fs_add_bool(mut fs: FlagSet, long: str, short: u8, def: bool, desc: str) {
+    fs.defs.push(FlagDef {
+        long: long.clone(),
+        short: short,
+        kind: .Bool,
+        desc: desc.clone(),
+        str_val: "",
+        int_val: 0,
+        bool_val: def,
+        def_bool: def,
+    })
+}
+
+fn fs_find_long(fs: FlagSet, name: str) -> Option<u64> {
+    for i in 0..fs.defs.len() {
+        if fs.defs[i].long == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn fs_find_short(fs: FlagSet, ch: u8) -> Option<u64> {
+    if ch == 0 {
+        return .None
+    }
+    for i in 0..fs.defs.len() {
+        if fs.defs[i].short == ch {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn fs_get_str(fs: FlagSet, long: str) -> str {
+    match fs_find_long(fs, long) {
+        .Some(i) => fs.defs[i].str_val.clone(),
+        .None => "",
+    }
+}
+
+pub fn fs_get_int(fs: FlagSet, long: str) -> i64 {
+    match fs_find_long(fs, long) {
+        .Some(i) => fs.defs[i].int_val,
+        .None => 0,
+    }
+}
+
+pub fn fs_get_bool(fs: FlagSet, long: str) -> bool {
+    match fs_find_long(fs, long) {
+        .Some(i) => fs.defs[i].bool_val,
+        .None => false,
+    }
+}
+
+pub fn fs_format_help(fs: FlagSet) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("USAGE: ${fs.parent} [flags] args\nflags:\n")
+    for d in fs.defs {
+        if d.short != 0 {
+            out.push_str("  -")
+            out.push_byte(d.short)
+            out.push_str(",--${d.long}:  ${d.desc}\n")
+        } else {
+            out.push_str("  --${d.long}:  ${d.desc}\n")
+        }
+    }
+    out.push_str("  -h,--help:  show this help\n")
+    out.to_str() ?? ""
+}
+
+fn parse_bool_val(s: str) -> Option<bool> {
+    if s == "1" || s == "t" || s == "T" || s == "true" || s == "TRUE" || s == "True" {
+        return .Some(true)
+    }
+    if s == "0" || s == "f" || s == "F" || s == "false" || s == "FALSE" || s == "False" {
+        return .Some(false)
+    }
+    .None
+}
+
+fn fs_assign(mut fs: FlagSet, idx: u64, val: str) fails { UsageError } {
+    if fs.defs[idx].kind is .Str {
+        fs.defs[idx].str_val = val.clone()
+        return
+    }
+    if fs.defs[idx].kind is .Int {
+        let long_name = fs.defs[idx].long.clone()
+        let n = std.num.parse_i64(val) catch {
+            std.Malformed { .. } => fail usage_err("invalid integer value for --$long_name: $val")
+            std.Overflow { .. } => fail usage_err("invalid integer value for --$long_name: $val")
+        }
+        fs.defs[idx].int_val = n
+    }
+}
+
+pub fn fs_parse(
+    mut fs: FlagSet,
+    args: [str],
+    stop_at_first_non_flag: bool,
+) fails { UsageError, HelpRequested } {
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--" {
+            for k in (i + 1)..args.len() {
+                fs.args.push(args[k].clone())
+            }
+            return
+        }
+        if !arg.starts_with("-") || arg == "-" {
+            if stop_at_first_non_flag {
+                for k in i..args.len() {
+                    fs.args.push(args[k].clone())
+                }
+                return
+            }
+            fs.args.push(arg.clone())
+            i += 1
+            continue
+        }
+
+        if arg.starts_with("--") {
+            let body = arg[2..arg.len()].clone()
+            let (name, val, has_val) = match cut_first(body, "=") {
+                .Some((n, v)) => (n, v, true),
+                .None => (body, "", false),
+            }
+            if name == "help" {
+                fail HelpRequested {}
+            }
+            if !has_val && name.starts_with("no") {
+                let tail = name[2..name.len()].clone()
+                if fs_find_long(fs, tail) is .Some(nidx) {
+                    if fs.defs[nidx].kind is .Bool {
+                        fs.defs[nidx].bool_val = false
+                        i += 1
+                        continue
+                    }
+                }
+            }
+            let idx = match fs_find_long(fs, name) {
+                .Some(ix) => ix,
+                .None => fail usage_err("unknown option: --$name"),
+            }
+            if fs.defs[idx].kind is .Bool {
+                if has_val {
+                    match parse_bool_val(val) {
+                        .Some(b) => { fs.defs[idx].bool_val = b }
+                        .None => fail usage_err("invalid boolean value for --$name: $val"),
+                    }
+                } else {
+                    let def_b = fs.defs[idx].def_bool
+                    fs.defs[idx].bool_val = !def_b
+                }
+                i += 1
+                continue
+            }
+            let use_val = val
+            if !has_val {
+                if i + 1 >= args.len() {
+                    fail usage_err("option --$name requires an argument")
+                }
+                i += 1
+                use_val = args[i].clone()
+            }
+            fs_assign(mut fs, idx, use_val)?
+            i += 1
+            continue
+        }
+
+        // Short flag(s): -a val, -aval, -a=val, or bundled bools -AU
+        let shorts = arg[1..arg.len()].clone()
+        let j: u64 = 0
+        while j < shorts.len() {
+            let ch = shorts.byte(j)
+            let ch_s = std.text.from_utf8([ch]) ?? "?"
+            if ch == 'h' {
+                fail HelpRequested {}
+            }
+            let idx = match fs_find_short(fs, ch) {
+                .Some(ix) => ix,
+                .None => fail usage_err("unknown option: -$ch_s"),
+            }
+            if fs.defs[idx].kind is .Bool {
+                let def_b = fs.defs[idx].def_bool
+                fs.defs[idx].bool_val = !def_b
+                j += 1
+                continue
+            }
+            let val = if j + 1 < shorts.len() {
+                let rest = shorts[(j + 1)..shorts.len()].clone()
+                if rest.starts_with("=") { rest[1..rest.len()].clone() } else { rest }
+            } else {
+                if i + 1 >= args.len() {
+                    fail usage_err("option -$ch_s requires an argument")
+                }
+                i += 1
+                args[i].clone()
+            }
+            fs_assign(mut fs, idx, val)?
+            break
+        }
+        i += 1
+    }
+}

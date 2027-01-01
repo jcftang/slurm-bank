@@ -1,0 +1,31 @@
+pub service HostInfo {
+    fn actor() -> str
+    fn username() -> str
+    fn hostname() -> str
+}
+
+pub layer HostInfo.Os: HostInfo needs { Posix, std.sys.Env } {
+    fn actor() -> str {
+        let u = posix_current_username()
+        if !u.is_empty() {
+            return u
+        }
+        std.sys.Env.var("USER") ?? ""
+    }
+    fn username() -> str {
+        let env_u = std.sys.Env.var("USER") ?? ""
+        if !env_u.is_empty() {
+            return env_u
+        }
+        posix_current_username()
+    }
+    fn hostname() -> str {
+        posix_gethostname()
+    }
+}
+
+pub layer HostInfo.Static(actor_v: str, user_v: str, host_v: str): HostInfo {
+    fn actor() -> str { actor_v.clone() }
+    fn username() -> str { user_v.clone() }
+    fn hostname() -> str { host_v.clone() }
+}

@@ -1,0 +1,693 @@
+pub fn validate_output_format(format: str) -> str fails { BankError } {
+    if format.is_empty() {
+        return "text"
+    }
+    if format == "text" || format == "json" || format == "csv" {
+        return format.clone()
+    }
+    fail bank_err("unsupported format '$format'; use 'text', 'json', or 'csv'")
+}
+
+pub fn repeat_str(s: str, count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() * count)
+    for _i in 0..count {
+        out.push_str(s)
+    }
+    out.to_str() ?? ""
+}
+
+pub fn pad_right(s: str, width: u64) -> str {
+    if s.len() >= width {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(width)
+    out.push_str(s)
+    for _i in 0..(width - s.len()) {
+        out.push_byte(' ')
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn pad_left(s: str, width: u64) -> str {
+    if s.len() >= width {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(width)
+    for _i in 0..(width - s.len()) {
+        out.push_byte(' ')
+    }
+    out.push_str(s)
+    out.to_str() ?? s.clone()
+}
+
+/// Formats an integer with comma thousands separators, handling i64.MIN safely.
+pub fn format_thousands(n: i64) -> str {
+    let neg = n < 0
+    let s = if neg {
+        if n == std.i64.MIN {
+            "9223372036854775808"
+        } else {
+            "${0 - n}"
+        }
+    } else {
+        "$n"
+    }
+    if s.len() <= 3 {
+        if neg {
+            return "-$s"
+        }
+        return s
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len() + s.len() / 3 + 1)
+    if neg {
+        out.push_byte('-')
+    }
+    let rem = s.len() % 3
+    if rem == 0 {
+        rem = 3
+    }
+    out.push_str(s[0..rem])
+    let i = rem
+    while i < s.len() {
+        out.push_byte(',')
+        out.push_str(s[i..(i + 3)])
+        i += 3
+    }
+    out.to_str() ?? s
+}
+
+fn format_hrs(v: i64) -> str {
+    if v == 0 { "0" } else { format_thousands(v) }
+}
+
+fn format_opt_hrs(v: Option<i64>) -> str {
+    match v {
+        .Some(x) => format_thousands(x),
+        .None => "N/A",
+    }
+}
+
+fn push_csv_field(mut out: std.bytes.Bytes, field: str) {
+    let needs_quote = field.contains(",") || field.contains("\"") || field.contains("\n") || field.contains("\r")
+    if !needs_quote {
+        out.push_str(field)
+        return
+    }
+    out.push_byte('"')
+    for i in 0..field.len() {
+        let b = field.byte(i)
+        if b == '"' {
+            out.push_byte('"')
+            out.push_byte('"')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+fn push_csv_row(mut out: std.bytes.Bytes, row: [str]) {
+    for i in 0..row.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        push_csv_field(mut out, row[i])
+    }
+    out.push_byte('\n')
+}
+
+fn push_json_kv_str(mut out: std.bytes.Bytes, indent: str, key: str, val: str, comma: bool) {
+    out.push_str(indent)
+    std.json.push_str(mut out, key)
+    out.push_str(": ")
+    std.json.push_str(mut out, val)
+    if comma { out.push_byte(',') }
+    out.push_byte('\n')
+}
+
+fn push_json_kv_i64(mut out: std.bytes.Bytes, indent: str, key: str, val: i64, comma: bool) {
+    out.push_str(indent)
+    std.json.push_str(mut out, key)
+    out.push_str(": ")
+    out.push_i64(val)
+    if comma { out.push_byte(',') }
+    out.push_byte('\n')
+}
+
+fn push_json_kv_bool(mut out: std.bytes.Bytes, indent: str, key: str, val: bool, comma: bool) {
+    out.push_str(indent)
+    std.json.push_str(mut out, key)
+    out.push_str(if val { ": true" } else { ": false" })
+    if comma { out.push_byte(',') }
+    out.push_byte('\n')
+}
+
+fn push_json_kv_opt_i64(mut out: std.bytes.Bytes, indent: str, key: str, val: Option<i64>, comma: bool) {
+    out.push_str(indent)
+    std.json.push_str(mut out, key)
+    out.push_str(": ")
+    match val {
+        .Some(x) => out.push_i64(x),
+        .None => out.push_str("null"),
+    }
+    if comma { out.push_byte(',') }
+    out.push_byte('\n')
+}
+
+pub fn format_raw_balance(raw: RawBalanceResult, format: str) -> str fails { BankError } {
+    let fmt = validate_output_format(format)?
+    if fmt == "json" {
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\n")
+        push_json_kv_str(mut out, "  ", "account", raw.account, true)
+        push_json_kv_opt_i64(mut out, "  ", "available", raw.available, true)
+        push_json_kv_str(mut out, "  ", "cluster", raw.cluster, true)
+        push_json_kv_str(mut out, "  ", "tres", raw.tres, true)
+        push_json_kv_str(mut out, "  ", "unit", raw.unit, false)
+        out.push_str("}\n")
+        return out.to_str() ?? ""
+    }
+    if fmt == "csv" {
+        let out = std.bytes.Bytes.new()
+        push_csv_row(mut out, ["cluster", "account", "tres", "available"])
+        let avail = match raw.available {
+            .Some(v) => "$v",
+            .None => "N/A",
+        }
+        push_csv_row(mut out, [raw.cluster.clone(), raw.account.clone(), raw.tres.clone(), avail])
+        return out.to_str() ?? ""
+    }
+    match raw.available {
+        .Some(v) => "$v\n",
+        .None => "N/A\n",
+    }
+}
+
+pub fn format_balance_report(report: BalanceReport, format: str) -> str fails { BankError } {
+    let fmt = validate_output_format(format)?
+    if report.raw {
+        return format_raw_balance(RawBalanceResult {
+            cluster: report.cluster.clone(),
+            account: report.raw_account.clone(),
+            tres: report.tres.clone(),
+            unit: report.unit.clone(),
+            available: report.raw_available,
+        }, fmt)?
+    }
+    if fmt == "json" {
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\n")
+        push_json_kv_str(mut out, "  ", "cluster", report.cluster, true)
+        push_json_kv_str(mut out, "  ", "tres", report.tres, true)
+        push_json_kv_str(mut out, "  ", "unit", report.unit, true)
+        if report.historical {
+            push_json_kv_bool(mut out, "  ", "historical", true, true)
+        }
+        if !report.start_date.is_empty() {
+            push_json_kv_str(mut out, "  ", "start_date", report.start_date, true)
+        }
+        if !report.end_date.is_empty() {
+            push_json_kv_str(mut out, "  ", "end_date", report.end_date, true)
+        }
+        if report.accounts.is_empty() {
+            out.push_str("  \"accounts\": []\n")
+        } else {
+            out.push_str("  \"accounts\": [\n")
+            for i in 0..report.accounts.len() {
+                let acct = report.accounts[i]
+                out.push_str("    {\n")
+                push_json_kv_str(mut out, "      ", "account", acct.account, true)
+                push_json_kv_i64(mut out, "      ", "usage", acct.usage, true)
+                if acct.limit is .Some(v) {
+                    push_json_kv_i64(mut out, "      ", "limit", v, true)
+                }
+                if acct.available is .Some(v) {
+                    push_json_kv_i64(mut out, "      ", "available", v, true)
+                }
+                if acct.running is .Some(v) {
+                    push_json_kv_i64(mut out, "      ", "running", v, true)
+                }
+                if acct.effective_available is .Some(v) {
+                    push_json_kv_i64(mut out, "      ", "effective_available", v, true)
+                }
+                if acct.users.is_empty() {
+                    out.push_str("      \"users\": []\n")
+                } else {
+                    out.push_str("      \"users\": [\n")
+                    for j in 0..acct.users.len() {
+                        let u = acct.users[j]
+                        out.push_str("        {\n")
+                        push_json_kv_str(mut out, "          ", "user", u.user, true)
+                        push_json_kv_i64(mut out, "          ", "usage", u.usage, true)
+                        push_json_kv_bool(mut out, "          ", "current", u.current, false)
+                        out.push_str(if j + 1 < acct.users.len() { "        },\n" } else { "        }\n" })
+                    }
+                    out.push_str("      ]\n")
+                }
+                out.push_str(if i + 1 < report.accounts.len() { "    },\n" } else { "    }\n" })
+            }
+            out.push_str("  ]\n")
+        }
+        out.push_str("}\n")
+        return out.to_str() ?? ""
+    }
+    if fmt == "csv" {
+        let out = std.bytes.Bytes.new()
+        if report.historical {
+            push_csv_row(mut out, ["user", "user_usage", "account", "account_usage"])
+        } else if report.show_committed {
+            push_csv_row(mut out, ["user", "user_usage", "account", "account_usage", "account_limit", "available", "running", "effective_available"])
+        } else {
+            push_csv_row(mut out, ["user", "user_usage", "account", "account_usage", "account_limit", "available"])
+        }
+        for acct in report.accounts {
+            for u in acct.users {
+                if report.historical {
+                    push_csv_row(mut out, [u.user.clone(), "${u.usage}", acct.account.clone(), "${acct.usage}"])
+                } else {
+                    let lim_s = match acct.limit { .Some(v) => "$v", .None => "0" }
+                    let avail_s = match acct.available { .Some(v) => "$v", .None => "N/A" }
+                    if report.show_committed {
+                        let run_s = match acct.running { .Some(v) => "$v", .None => "0" }
+                        let eff_s = match acct.effective_available { .Some(v) => "$v", .None => "N/A" }
+                        push_csv_row(mut out, [u.user.clone(), "${u.usage}", acct.account.clone(), "${acct.usage}", lim_s, avail_s, run_s, eff_s])
+                    } else {
+                        push_csv_row(mut out, [u.user.clone(), "${u.usage}", acct.account.clone(), "${acct.usage}", lim_s, avail_s])
+                    }
+                }
+            }
+        }
+        return out.to_str() ?? ""
+    }
+
+    let (unit_short, unit_long) = tres_statement_header(Tres { raw: report.tres.clone() })
+    let out = std.bytes.Bytes.new()
+    if report.historical {
+        out.push_str("${repeat_str("-", 70)}\n")
+        out.push_str("User/Account Utilisation on ${report.cluster} ${report.start_date} - ${report.end_date}\n")
+        out.push_str("Time reported in $unit_long\n")
+        out.push_str("${repeat_str("-", 70)}\n")
+        out.push_str("${pad_right("User", 10)} ${pad_left("Usage", 9)} | ${pad_left("Account", 14)} ${pad_left("Usage", 9)}\n")
+        out.push_str("${repeat_str("-", 10)} ${repeat_str("-", 9)} + ${repeat_str("-", 14)} ${repeat_str("-", 9)}\n")
+    } else if report.show_committed {
+        out.push_str("${pad_right("User", 10)} ${pad_left("Usage", 9)} | ${pad_left("Account", 14)} ${pad_left("Usage", 9)} | ${pad_left("Account Limit", 13)} ${pad_left("Available", 9)} ${pad_left("Running", 9)} ${pad_left("Effective", 9)} ($unit_short)\n")
+        out.push_str("${repeat_str("-", 10)} ${repeat_str("-", 9)} + ${repeat_str("-", 14)} ${repeat_str("-", 9)} + ${repeat_str("-", 13)} ${repeat_str("-", 9)} ${repeat_str("-", 9)} ${repeat_str("-", 9)}\n")
+    } else {
+        out.push_str("${pad_right("User", 10)} ${pad_left("Usage", 9)} | ${pad_left("Account", 14)} ${pad_left("Usage", 9)} | ${pad_left("Account Limit", 13)} ${pad_left("Available", 9)} ($unit_short)\n")
+        out.push_str("${repeat_str("-", 10)} ${repeat_str("-", 9)} + ${repeat_str("-", 14)} ${repeat_str("-", 9)} + ${repeat_str("-", 13)} ${repeat_str("-", 9)}\n")
+    }
+
+    for idx in 0..report.accounts.len() {
+        let acct = report.accounts[idx]
+        if idx > 0 && report.multiple_accs {
+            out.push_byte('\n')
+        }
+        for u in acct.users {
+            let label = if report.multiple_users && u.current { "${u.user} *" } else { u.user.clone() }
+            if report.historical {
+                out.push_str("${pad_right(label, 10)} ${pad_left(format_hrs(u.usage), 9)} | ${pad_left(acct.account, 14)} ${pad_left(format_hrs(acct.usage), 9)}\n")
+            } else if report.show_committed {
+                let lim_v = acct.limit ?? 0
+                let run_v = acct.running ?? 0
+                out.push_str("${pad_right(label, 10)} ${pad_left(format_hrs(u.usage), 9)} | ${pad_left(acct.account, 14)} ${pad_left(format_hrs(acct.usage), 9)} | ${pad_left(format_hrs(lim_v), 13)} ${pad_left(format_opt_hrs(acct.available), 9)} ${pad_left(format_hrs(run_v), 9)} ${pad_left(format_opt_hrs(acct.effective_available), 9)}\n")
+            } else {
+                let lim_v = acct.limit ?? 0
+                out.push_str("${pad_right(label, 10)} ${pad_left(format_hrs(u.usage), 9)} | ${pad_left(acct.account, 14)} ${pad_left(format_hrs(acct.usage), 9)} | ${pad_left(format_hrs(lim_v), 13)} ${pad_left(format_opt_hrs(acct.available), 9)}\n")
+            }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn format_balance_check(res: BalanceCheckResult, format: str, verbose: bool) -> str fails { BankError } {
+    let fmt = validate_output_format(format)?
+    if fmt == "json" {
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\n")
+        push_json_kv_str(mut out, "  ", "cluster", res.cluster, true)
+        push_json_kv_str(mut out, "  ", "account", res.account, true)
+        push_json_kv_str(mut out, "  ", "tres", res.tres, true)
+        push_json_kv_i64(mut out, "  ", "current_balance", res.current_balance, true)
+        push_json_kv_i64(mut out, "  ", "requested_hours", res.requested_hours, true)
+        push_json_kv_i64(mut out, "  ", "expected_balance", res.expected_balance, true)
+        push_json_kv_bool(mut out, "  ", "sufficient", res.sufficient, false)
+        out.push_str("}\n")
+        return out.to_str() ?? ""
+    }
+    if fmt == "csv" {
+        let out = std.bytes.Bytes.new()
+        push_csv_row(mut out, ["cluster", "account", "tres", "current_balance", "requested_hours", "expected_balance", "sufficient"])
+        let suf = if res.sufficient { "true" } else { "false" }
+        push_csv_row(mut out, [res.cluster.clone(), res.account.clone(), res.tres.clone(), "${res.current_balance}", "${res.requested_hours}", "${res.expected_balance}", suf])
+        return out.to_str() ?? ""
+    }
+    if verbose {
+        let s = "${pad_right("Current balance", 20)} = ${pad_left(format_thousands(res.current_balance), 10)}\n${pad_right("Requested hours", 20)} = ${pad_left(format_thousands(res.requested_hours), 10)}\n"
+        if res.sufficient {
+            return "$s${pad_right("Expected balance", 20)} = ${pad_left(format_thousands(res.expected_balance), 10)}\n"
+        }
+        return "$s${pad_right("Expected balance", 20)} = ${pad_left(format_thousands(res.expected_balance), 10)}  <= warning: job won't run successfully\n"
+    }
+    "${res.expected_balance}\n"
+}
+
+pub fn format_cluster_list(clusters: [str], format: str) -> str fails { BankError } {
+    let fmt = validate_output_format(format)?
+    if fmt == "json" {
+        if clusters.is_empty() {
+            return "[]\n"
+        }
+        let out = std.bytes.Bytes.new()
+        out.push_str("[\n")
+        for i in 0..clusters.len() {
+            out.push_str("  ")
+            std.json.push_str(mut out, clusters[i])
+            if i + 1 < clusters.len() { out.push_byte(',') }
+            out.push_byte('\n')
+        }
+        out.push_str("]\n")
+        return out.to_str() ?? ""
+    }
+    if fmt == "csv" {
+        let out = std.bytes.Bytes.new()
+        push_csv_row(mut out, ["cluster"])
+        for i in 0..clusters.len() {
+            push_csv_row(mut out, [clusters[i].clone()])
+        }
+        let s = out.to_str() ?? ""
+        return s
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..clusters.len() {
+        out.push_str(clusters[i])
+        out.push_byte('\n')
+    }
+    out.to_str() ?? ""
+}
+
+pub fn format_cluster_capacity(rows: [ClusterCapacityRow], display_period_in: str, format: str) -> str fails { BankError } {
+    let fmt = validate_output_format(format)?
+    if fmt == "json" {
+        let out = std.bytes.Bytes.new()
+        if rows.is_empty() {
+            return "[]\n"
+        }
+        out.push_str("[\n")
+        for i in 0..rows.len() {
+            let r = rows[i]
+            out.push_str("  {\n")
+            push_json_kv_str(mut out, "    ", "cluster", r.cluster, true)
+            if !r.partition.is_empty() {
+                push_json_kv_str(mut out, "    ", "partition", r.partition, true)
+            }
+            push_json_kv_i64(mut out, "    ", "cores", r.cores, true)
+            push_json_kv_str(mut out, "    ", "period", r.period, true)
+            push_json_kv_i64(mut out, "    ", "hours", r.hours, true)
+            push_json_kv_i64(mut out, "    ", "minutes", r.minutes, true)
+            push_json_kv_i64(mut out, "    ", "seconds", r.seconds, false)
+            out.push_str(if i + 1 < rows.len() { "  },\n" } else { "  }\n" })
+        }
+        out.push_str("]\n")
+        return out.to_str() ?? ""
+    }
+    if fmt == "csv" {
+        let out = std.bytes.Bytes.new()
+        push_csv_row(mut out, ["cluster", "cores", "period", "hours", "minutes", "seconds"])
+        for i in 0..rows.len() {
+            let r = rows[i]
+            push_csv_row(mut out, [r.cluster.clone(), "${r.cores}", r.period.clone(), "${r.hours}", "${r.minutes}", "${r.seconds}"])
+        }
+        return out.to_str() ?? ""
+    }
+    let dp = if display_period_in.is_empty() { "all" } else { display_period_in.clone() }
+    if dp != "hours" && dp != "minutes" && dp != "seconds" && dp != "all" {
+        fail bank_err("invalid display period: $dp")
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let result = if dp == "hours" {
+            pad_left("${format_thousands(r.hours)} hrs", 16)
+        } else if dp == "minutes" {
+            pad_left("${format_thousands(r.minutes)} mins", 20)
+        } else if dp == "seconds" {
+            pad_left("${format_thousands(r.seconds)} secs", 22)
+        } else {
+            "${pad_left("${format_thousands(r.hours)} hrs", 16)}${pad_left("${format_thousands(r.minutes)} mins", 20)}${pad_left("${format_thousands(r.seconds)} secs", 22)}"
+        }
+        out.push_str("Cluster = ${pad_right(r.cluster, 10)}")
+        if !r.partition.is_empty() {
+            out.push_str("Partition = ${pad_right(r.partition, 9)}")
+        }
+        out.push_str("Cores = ${pad_left("${r.cores}", 6)}  Period = ${pad_right(r.period, 7)}Avail = $result\n")
+    }
+    out.to_str() ?? ""
+}
+
+pub fn format_billing_weights(rows: [PartitionBillingWeight], format: str) -> str fails { BankError } {
+    let fmt = validate_output_format(format)?
+    if fmt == "json" {
+        let out = std.bytes.Bytes.new()
+        if rows.is_empty() {
+            return "[]\n"
+        }
+        out.push_str("[\n")
+        for i in 0..rows.len() {
+            let r = rows[i]
+            out.push_str("  {\n")
+            push_json_kv_str(mut out, "    ", "cluster", r.cluster, true)
+            push_json_kv_str(mut out, "    ", "partition", r.partition, true)
+            push_json_kv_bool(mut out, "    ", "default", r.is_default, true)
+            push_json_kv_str(mut out, "    ", "tres_billing_weights", r.tres_billing_weights, false)
+            out.push_str(if i + 1 < rows.len() { "  },\n" } else { "  }\n" })
+        }
+        out.push_str("]\n")
+        return out.to_str() ?? ""
+    }
+    if fmt == "csv" {
+        let out = std.bytes.Bytes.new()
+        push_csv_row(mut out, ["cluster", "partition", "default", "tres_billing_weights"])
+        for i in 0..rows.len() {
+            let r = rows[i]
+            let def_s = if r.is_default { "true" } else { "false" }
+            push_csv_row(mut out, [r.cluster.clone(), r.partition.clone(), def_s, r.tres_billing_weights.clone()])
+        }
+        return out.to_str() ?? ""
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("${pad_right("Cluster", 14)} ${pad_right("Partition", 16)} ${pad_right("Default", 8)} TRESBillingWeights\n")
+    out.push_str("${repeat_str("-", 72)}\n")
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let w = if r.tres_billing_weights.is_empty() { "(none)" } else { r.tres_billing_weights.clone() }
+        let def_s = if r.is_default { "yes" } else { "no" }
+        out.push_str("${pad_right(r.cluster, 14)} ${pad_right(r.partition, 16)} ${pad_right(def_s, 8)} $w\n")
+    }
+    out.to_str() ?? ""
+}
+
+pub fn format_coordinators(rows: [CoordinatorRow], format: str) -> str fails { BankError } {
+    let fmt = validate_output_format(format)?
+    if fmt == "json" {
+        let out = std.bytes.Bytes.new()
+        if rows.is_empty() {
+            return "[]\n"
+        }
+        out.push_str("[\n")
+        for i in 0..rows.len() {
+            let r = rows[i]
+            out.push_str("  {\n")
+            push_json_kv_str(mut out, "    ", "account", r.account, true)
+            if r.coordinators.is_empty() {
+                out.push_str("    \"coordinators\": []\n")
+            } else {
+                out.push_str("    \"coordinators\": [\n")
+                for j in 0..r.coordinators.len() {
+                    out.push_str("      ")
+                    std.json.push_str(mut out, r.coordinators[j])
+                    if j + 1 < r.coordinators.len() { out.push_byte(',') }
+                    out.push_byte('\n')
+                }
+                out.push_str("    ]\n")
+            }
+            out.push_str(if i + 1 < rows.len() { "  },\n" } else { "  }\n" })
+        }
+        out.push_str("]\n")
+        return out.to_str() ?? ""
+    }
+    if fmt == "csv" {
+        let out = std.bytes.Bytes.new()
+        push_csv_row(mut out, ["account", "coordinators"])
+        for i in 0..rows.len() {
+            let r = rows[i]
+            push_csv_row(mut out, [r.account.clone(), std.text.join(r.coordinators, ",")])
+        }
+        return out.to_str() ?? ""
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("${pad_right("Account", 20)} Coordinators\n")
+    out.push_str("${repeat_str("-", 50)}\n")
+    for i in 0..rows.len() {
+        let r = rows[i]
+        out.push_str("${pad_right(r.account, 20)} ${std.text.join(r.coordinators, ",")}\n")
+    }
+    out.to_str() ?? ""
+}
+
+pub fn format_projects(rows: [ProjectRow], raw_text: str, format: str) -> str fails { BankError } {
+    let fmt = validate_output_format(format)?
+    if fmt == "json" {
+        let out = std.bytes.Bytes.new()
+        if rows.is_empty() {
+            return "[]\n"
+        }
+        out.push_str("[\n")
+        for i in 0..rows.len() {
+            let r = rows[i]
+            out.push_str("  {\n")
+            push_json_kv_str(mut out, "    ", "cluster", r.cluster, true)
+            push_json_kv_str(mut out, "    ", "account", r.account, false)
+            out.push_str(if i + 1 < rows.len() { "  },\n" } else { "  }\n" })
+        }
+        out.push_str("]\n")
+        return out.to_str() ?? ""
+    }
+    if fmt == "csv" {
+        let out = std.bytes.Bytes.new()
+        push_csv_row(mut out, ["cluster", "account"])
+        for i in 0..rows.len() {
+            let r = rows[i]
+            push_csv_row(mut out, [r.cluster.clone(), r.account.clone()])
+        }
+        return out.to_str() ?? ""
+    }
+    raw_text.clone()
+}
+
+pub fn format_users(rows: [UserRow], raw_text: str, format: str) -> str fails { BankError } {
+    let fmt = validate_output_format(format)?
+    if fmt == "json" {
+        let out = std.bytes.Bytes.new()
+        if rows.is_empty() {
+            return "[]\n"
+        }
+        out.push_str("[\n")
+        for i in 0..rows.len() {
+            let r = rows[i]
+            out.push_str("  {\n")
+            push_json_kv_str(mut out, "    ", "user", r.user, true)
+            push_json_kv_str(mut out, "    ", "default_account", r.default_account, true)
+            push_json_kv_str(mut out, "    ", "admin_level", r.admin_level, false)
+            out.push_str(if i + 1 < rows.len() { "  },\n" } else { "  }\n" })
+        }
+        out.push_str("]\n")
+        return out.to_str() ?? ""
+    }
+    if fmt == "csv" {
+        let out = std.bytes.Bytes.new()
+        push_csv_row(mut out, ["user", "default_account", "admin_level"])
+        for i in 0..rows.len() {
+            let r = rows[i]
+            push_csv_row(mut out, [r.user.clone(), r.default_account.clone(), r.admin_level.clone()])
+        }
+        return out.to_str() ?? ""
+    }
+    raw_text.clone()
+}
+
+pub fn format_user_account(res: UserAccountResult, format: str) -> str fails { BankError } {
+    let fmt = validate_output_format(format)?
+    if fmt == "json" {
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\n")
+        push_json_kv_str(mut out, "  ", "cluster", res.cluster, true)
+        push_json_kv_str(mut out, "  ", "default_account", res.default_account, true)
+        push_json_kv_str(mut out, "  ", "user", res.user, false)
+        out.push_str("}\n")
+        return out.to_str() ?? ""
+    }
+    if fmt == "csv" {
+        let out = std.bytes.Bytes.new()
+        push_csv_row(mut out, ["user", "cluster", "default_account"])
+        push_csv_row(mut out, [res.user.clone(), res.cluster.clone(), res.default_account.clone()])
+        return out.to_str() ?? ""
+    }
+    if !res.raw_text.is_empty() {
+        return res.raw_text.clone()
+    }
+    if !res.default_account.is_empty() {
+        return "${res.default_account}\n"
+    }
+    ""
+}
+
+pub fn format_audit(entries: [AuditEntry], format: str) -> str fails { BankError } {
+    let fmt = validate_output_format(format)?
+    if fmt == "json" {
+        let out = std.bytes.Bytes.new()
+        if entries.is_empty() {
+            return "[]\n"
+        }
+        out.push_str("[\n")
+        for i in 0..entries.len() {
+            let e = entries[i]
+            let has_job = e.job_id != 0
+            let has_reason = !e.reason.is_empty()
+            let has_forced = e.forced
+            out.push_str("  {\n")
+            push_json_kv_str(mut out, "    ", "ts", e.ts, true)
+            push_json_kv_str(mut out, "    ", "op", e.op, true)
+            push_json_kv_str(mut out, "    ", "actor", e.actor, true)
+            push_json_kv_str(mut out, "    ", "host", e.host, true)
+            push_json_kv_str(mut out, "    ", "cluster", e.cluster, true)
+            push_json_kv_str(mut out, "    ", "account", e.account, true)
+            push_json_kv_str(mut out, "    ", "tres", e.tres, true)
+            push_json_kv_i64(mut out, "    ", "delta_hours", e.delta_hours, true)
+            push_json_kv_i64(mut out, "    ", "before_mins", e.before_mins, true)
+            push_json_kv_i64(mut out, "    ", "after_mins", e.after_mins, has_job || has_reason || has_forced)
+            if has_job {
+                push_json_kv_i64(mut out, "    ", "job_id", e.job_id, has_reason || has_forced)
+            }
+            if has_reason {
+                push_json_kv_str(mut out, "    ", "reason", e.reason, has_forced)
+            }
+            if has_forced {
+                push_json_kv_bool(mut out, "    ", "forced", true, false)
+            }
+            out.push_str(if i + 1 < entries.len() { "  },\n" } else { "  }\n" })
+        }
+        out.push_str("]\n")
+        return out.to_str() ?? ""
+    }
+    if fmt == "csv" {
+        let out = std.bytes.Bytes.new()
+        push_csv_row(mut out, [
+            "ts", "op", "actor", "host", "cluster", "account", "tres",
+            "delta_hours", "before_mins", "after_mins", "job_id", "reason", "forced",
+        ])
+        for i in 0..entries.len() {
+            let e = entries[i]
+            let job_str = if e.job_id > 0 { "${e.job_id}" } else { "" }
+            let forced_str = if e.forced { "true" } else { "false" }
+            push_csv_row(mut out, [
+                e.ts.clone(), e.op.clone(), e.actor.clone(), e.host.clone(), e.cluster.clone(), e.account.clone(), e.tres.clone(),
+                "${e.delta_hours}", "${e.before_mins}", "${e.after_mins}",
+                job_str, e.reason.clone(), forced_str,
+            ])
+        }
+        return out.to_str() ?? ""
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("${pad_right("Timestamp", 20)} ${pad_right("Op", 12)} ${pad_right("Actor", 10)} ${pad_right("Cluster", 12)} ${pad_right("Account", 14)} ${pad_right("TRES", 12)} ${pad_left("DeltaHr", 8)} ${pad_left("BeforeMin", 10)} ${pad_left("AfterMin", 10)}  Reason\n")
+    out.push_str("${repeat_str("-", 120)}\n")
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let reason = if e.job_id > 0 {
+            if !e.reason.is_empty() { "job=${e.job_id} ${e.reason}" } else { "job=${e.job_id}" }
+        } else {
+            e.reason.clone()
+        }
+        out.push_str("${pad_right(e.ts, 20)} ${pad_right(e.op, 12)} ${pad_right(e.actor, 10)} ${pad_right(e.cluster, 12)} ${pad_right(e.account, 14)} ${pad_right(e.tres, 12)} ${pad_left("${e.delta_hours}", 8)} ${pad_left("${e.before_mins}", 10)} ${pad_left("${e.after_mins}", 10)}  $reason\n")
+    }
+    out.to_str() ?? ""
+}

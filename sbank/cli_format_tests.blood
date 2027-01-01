@@ -1,0 +1,63 @@
+test "flagset_shflags_semantics" {
+    let fs = new_flag_set("sbank project useradd")
+    fs_add_str(mut fs, "cluster", 'c', "", "cluster")
+    fs_add_str(mut fs, "account", 'a', "", "account")
+    fs_add_int(mut fs, "time", 't', 0, "time")
+    fs_add_bool(mut fs, "all", 'A', false, "all")
+    fs_add_bool(mut fs, "useronly", 'U', false, "useronly")
+    fs_add_bool(mut fs, "setdefault", 's', true, "set default")
+
+    fs_parse(mut fs, ["-cmycluster", "-a=proj", "-t", "-5", "-AUs", "--", "-positional"], false)?
+    assert fs_get_str(fs, "cluster") == "mycluster"
+    assert fs_get_str(fs, "account") == "proj"
+    assert fs_get_int(fs, "time") == -5
+    assert fs_get_bool(fs, "all")
+    assert fs_get_bool(fs, "useronly")
+    assert !fs_get_bool(fs, "setdefault")
+    assert fs.args.len() == 1 && fs.args[0] == "-positional"
+
+    let fs2 = new_flag_set("sbank test")
+    fs_add_bool(mut fs2, "verbose", 'v', true, "verbose")
+    fs_parse(mut fs2, ["--noverbose"], false)?
+    assert !fs_get_bool(fs2, "verbose")
+
+    let fs3 = new_flag_set("sbank root")
+    fs_add_bool(mut fs3, "debug", 'd', false, "debug")
+    fs_parse(mut fs3, ["-d", "deposit", "-c", "c1"], true)?
+    assert fs_get_bool(fs3, "debug")
+    assert fs3.args.len() == 3 && fs3.args[0] == "deposit"
+
+    let fs4 = new_flag_set("sbank err")
+    fs_add_int(mut fs4, "num", 'n', 0, "num")
+    let r1: Option<()> = try fs_parse(mut fs4, ["--num=abc"], false)
+    assert r1.is_none()
+    let r2: Option<()> = try fs_parse(mut fs4, ["--unknown"], false)
+    assert r2.is_none()
+    let got_help = false
+    fs_parse(mut fs4, ["-h"], false) catch {
+        HelpRequested {} => { got_help = true }
+        UsageError { .. } => { got_help = false }
+    }
+    assert got_help
+}
+
+test "format_thousands_and_outputs" {
+    assert format_thousands(0) == "0"
+    assert format_thousands(999) == "999"
+    assert format_thousands(1000) == "1,000"
+    assert format_thousands(1234567) == "1,234,567"
+    assert format_thousands(-12345) == "-12,345"
+    assert format_thousands(std.i64.MIN) == "-9,223,372,036,854,775,808"
+
+    let raw_na = RawBalanceResult { cluster: "hpc", account: "ROOT", tres: "cpu", unit: "hours", available: .None }
+    assert format_raw_balance(raw_na, "text")? == "N/A\n"
+    let raw_json = format_raw_balance(raw_na, "json")?
+    assert raw_json.contains("\"available\": null")
+    let raw_csv = format_raw_balance(raw_na, "csv")?
+    assert raw_csv.contains("cluster,account,tres,available\nhpc,ROOT,cpu,N/A\n")
+
+    assert (try validate_output_format("xml")).is_err()
+    assert (try ceil_positive_f64(9223372036854775808.0)).is_err()
+    assert ceil_positive_f64(2.1)? == 3
+    assert ceil_positive_f64(2.0)? == 2
+}

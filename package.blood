@@ -1,0 +1,21 @@
+Package {
+    name: "sbank",
+    version: "1.5.0",
+    toolchain: "0.0.29",
+    src: "sbank",
+    entry: "main",
+    ffi: Ffi {
+        common: Link {
+            c_sources: ["c/posix_helpers.c"],
+        },
+        symbols: [
+            "sbank_flock_open_nb",
+            "sbank_flock_close",
+            "sbank_audit_verify_writable",
+            "sbank_audit_append_locked",
+            "sbank_gethostname",
+            "sbank_current_username",
+            "sbank_is_executable",
+        ],
+    },
+}

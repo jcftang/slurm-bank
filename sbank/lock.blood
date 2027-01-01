@@ -1,0 +1,154 @@
+const DEFAULT_LOCK_DIR: str = "/var/lock/slurm-bank"
+
+fn build_posix_crc_table() -> Vec<u32> {
+    let table: Vec<u32> = Vec.with_capacity(256)
+    for i in 0..256 {
+        let c: u32 = i.to_u32() << 24
+        for _j in 0..8 {
+            if (c & 0x80000000) != 0 {
+                c = (c << 1) ^ 0x04C11DB7
+            } else {
+                c = c << 1
+            }
+        }
+        table.push(c)
+    }
+    table
+}
+
+/// POSIX.2 cksum CRC-32 (polynomial 0x04C11DB7, MSB-first, length octets
+/// appended in base-256 little-endian order, bitwise inverted).
+pub fn posix_cksum(data: [u8]) -> u32 {
+    let table = build_posix_crc_table()
+    let crc: u32 = 0
+    for i in 0..data.len() {
+        let idx = ((crc >> 24) ^ data[i].to_u32()).to_u64()
+        crc = (crc << 8) ^ table[idx]
+    }
+    let n: u64 = data.len()
+    while n > 0 {
+        let low = (n & 0xff).to_u32()
+        let idx = ((crc >> 24) ^ low).to_u64()
+        crc = (crc << 8) ^ table[idx]
+        n = n >> 8
+    }
+    crc ^ 0xffffffff
+}
+
+/// Deterministic, case-insensitive lock filename matching legacy sbank-bank-common:
+/// sbank.<sanitized_key>.<posix_cksum>.lock.
+pub fn lock_filename(cluster: str, account: str) -> str {
+    let identity = ascii_lower("$cluster|$account")
+    let out = std.bytes.Bytes.with_capacity(identity.len())
+    let limit = if identity.len() < 120 { identity.len() } else { 120 }
+    for i in 0..limit {
+        let c = identity.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-' {
+            out.push_byte(c)
+        } else {
+            out.push_byte('_')
+        }
+    }
+    let sanitized = out.to_str() ?? ""
+    let cksum = posix_cksum(std.bytes.of_str(identity))
+    "sbank.$sanitized.$cksum.lock"
+}
+
+/// Deduplicates accounts case-insensitively and sorts them by lower-case name,
+/// preserving the first seen casing for error messages.
+pub fn canonical_accounts(accounts: [str]) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for i in 0..accounts.len() {
+        let acct = accounts[i]
+        let key = ascii_lower(acct)
+        if seen.contains(key) {
+            continue
+        }
+        let _ = seen.insert(move key)
+        out.push(acct.clone())
+    }
+    out.sort_by { a, b =>
+        let la = ascii_lower(a)
+        let lb = ascii_lower(b)
+        if la < lb {
+            Ordering.Less
+        } else if la > lb {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    out
+}
+
+pub struct LockHandle {
+    pub fds: Vec<i32>,
+    pub keys: Vec<str>,
+}
+
+pub fn empty_lock_handle() -> LockHandle {
+    LockHandle { fds: [], keys: [] }
+}
+
+pub service Locker {
+    fn lock(cluster: str, accounts: [str]) -> LockHandle fails { BankError }
+    fn unlock(move handle: LockHandle)
+}
+
+pub layer Locker.File: Locker needs { Posix, std.sys.Fs, std.sys.Env } {
+    fn lock(cluster: str, accounts: [str]) -> LockHandle fails { BankError } {
+        let ordered = canonical_accounts(accounts)
+        if ordered.is_empty() {
+            return empty_lock_handle()
+        }
+        let env_dir = std.sys.Env.var("SLURMBANK_LOCK_DIR") ?? ""
+        let lock_dir = if env_dir.is_empty() { DEFAULT_LOCK_DIR.clone() } else { env_dir }
+
+        std.sys.Fs.make_dir_all(lock_dir) catch {
+            std.sys.IoError { .. } => fail bank_err("cannot create $lock_dir; set SLURMBANK_LOCK_DIR to a writable lock directory shared by all sbank administration hosts")
+        }
+
+        let fds: Vec<i32> = []
+        let keys: Vec<str> = []
+        for acct in ordered {
+            let lock_path = std.path.join(lock_dir, lock_filename(cluster, acct))
+            let fd = posix_flock_open_nb(lock_path) catch {
+                e => {
+                    let i = fds.len()
+                    while i > 0 {
+                        i -= 1
+                        posix_flock_close(fds[i])
+                    }
+                    fail e
+                }
+            }
+            if fd == -2 {
+                let i = fds.len()
+                while i > 0 {
+                    i -= 1
+                    posix_flock_close(fds[i])
+                }
+                fail bank_err("another sbank deposit/deduct operation is already changing $acct on $cluster")
+            }
+            if fd < 0 {
+                let i = fds.len()
+                while i > 0 {
+                    i -= 1
+                    posix_flock_close(fds[i])
+                }
+                fail bank_err("lock directory $lock_dir is not writable; set SLURMBANK_LOCK_DIR to a writable shared directory")
+            }
+            fds.push(fd)
+        }
+        LockHandle { fds: move fds, keys: move keys }
+    }
+
+    fn unlock(move handle: LockHandle) {
+        let i = handle.fds.len()
+        while i > 0 {
+            i -= 1
+            posix_flock_close(handle.fds[i])
+        }
+    }
+}

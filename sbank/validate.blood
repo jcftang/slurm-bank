@@ -1,0 +1,387 @@
+pub const MAX_INT: i64 = 9223372036854775807
+pub const MAX_HOURS: i64 = 9223372036854775807 / 60
+
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+pub fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+pub fn is_ident_start(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == '_'
+}
+
+pub fn is_ident_char(b: u8) -> bool {
+    is_ident_start(b) || b == '.' || b == '@' || b == '-'
+}
+
+pub fn is_tres_name_char(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == '_' || b == '.' || b == '-'
+}
+
+pub fn is_tres_spec_char(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == '_' || b == '/' || b == ':' || b == '.' || b == '=' || b == '-'
+}
+
+pub fn ascii_lower(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+pub fn ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    std.text.eq_ignore_ascii_case(a, b)
+}
+
+pub fn is_all_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        if !is_ascii_digit(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_decimal_number(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let i: u64 = 0
+    while i < s.len() && is_ascii_digit(s.byte(i)) {
+        i += 1
+    }
+    if i == 0 {
+        return false
+    }
+    if i == s.len() {
+        return true
+    }
+    if s.byte(i) != '.' {
+        return false
+    }
+    i += 1
+    if i == s.len() {
+        return false
+    }
+    while i < s.len() {
+        if !is_ascii_digit(s.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn is_yyyymmdd(s: str) -> bool {
+    if s.len() != 10 {
+        return false
+    }
+    if s.byte(4) != '-' || s.byte(7) != '-' {
+        return false
+    }
+    for i in 0..10 {
+        if i != 4 && i != 7 {
+            if !is_ascii_digit(s.byte(i)) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+pub fn is_valid_strict_token(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    if !is_ident_start(s.byte(0)) {
+        return false
+    }
+    for i in 1..s.len() {
+        if !is_ident_char(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+fn is_unicode_space_char(c: u32) -> bool {
+    c == 0x20 || c == 0x09 || c == 0x0a || c == 0x0b || c == 0x0c || c == 0x0d || c == 0x85 || c == 0xa0
+}
+
+pub fn validate_identifier(value: str, label: str) fails { BankError } {
+    if value.is_empty() {
+        fail bank_err("$label must not be empty")
+    }
+    if value.starts_with("-") {
+        fail bank_err("$label '$value' must not start with '-'")
+    }
+    if value.contains(",") {
+        fail bank_err("$label '$value' must be a single name without commas")
+    }
+    for ch in value.chars() {
+        let code: u32 = ch
+        if is_unicode_space_char(code) {
+            fail bank_err("$label '$value' must not contain whitespace")
+        }
+        if code < 0x20 || code == 0x7f {
+            fail bank_err("$label '$value' contains unsupported characters")
+        }
+    }
+    if value.contains("=") || value.contains("|") {
+        fail bank_err("$label '$value' contains unsupported characters")
+    }
+}
+
+pub fn validate_strict_identifier(value: str, label: str) fails { BankError } {
+    if !is_valid_strict_token(value) {
+        fail bank_err("invalid $label: '$value'")
+    }
+}
+
+pub fn validate_slurm_list(value: str, label: str) fails { BankError } {
+    if value.is_empty() {
+        fail bank_err("invalid $label: '$value'")
+    }
+    let parts = value.split(",")
+    for p in parts {
+        if !is_valid_strict_token(p) {
+            fail bank_err("invalid $label: '$value'")
+        }
+    }
+}
+
+pub fn strip_leading_zeros(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) == '0' {
+        i += 1
+    }
+    if i == s.len() {
+        return "0"
+    }
+    s[i..s.len()].clone()
+}
+
+pub fn parse_uint(value: str, label: str) -> i64 fails { BankError } {
+    if !is_all_digits(value) {
+        fail bank_err("unexpected non-numeric $label '$value'")
+    }
+    let norm = strip_leading_zeros(value)
+    let v = std.num.parse_i64(norm) catch {
+        std.Malformed { .. } => fail bank_err("unexpected non-numeric $label '$value'")
+        std.Overflow { .. } => fail bank_err("$label '$norm' exceeds the largest value this sbank version can safely calculate")
+    }
+    if v < 0 {
+        fail bank_err("$label '$norm' exceeds the largest value this sbank version can safely calculate")
+    }
+    v
+}
+
+pub fn parse_hours(value: str) -> (i64, i64) fails { BankError } {
+    if !is_all_digits(value) {
+        fail bank_err("time must be a positive base-10 integer")
+    }
+    if value == "0" {
+        fail bank_err("time must be greater than 0")
+    }
+    if value.starts_with("0") {
+        fail bank_err("time must not contain leading zeroes")
+    }
+    let h = std.num.parse_i64(value) catch {
+        std.Malformed { .. } => fail bank_err("time must be a positive base-10 integer")
+        std.Overflow { .. } => fail bank_err("time is too large to convert safely to minutes")
+    }
+    if h > MAX_HOURS {
+        fail bank_err("time is too large to convert safely to minutes")
+    }
+    (h, h * 60)
+}
+
+pub fn safe_add(left: i64, right: i64) -> i64 fails { BankError } {
+    if left < 0 || right < 0 {
+        fail bank_err("accounting operands must be non-negative")
+    }
+    if left > MAX_INT - right {
+        fail bank_err("accounting value would overflow sbank's safe integer range")
+    }
+    left + right
+}
+
+pub fn safe_mul(a: i64, b: i64) -> i64 fails { BankError } {
+    if a == 0 || b == 0 {
+        return 0
+    }
+    if a < 0 || b < 0 {
+        fail bank_err("estimated CPU hours overflow safe integer range")
+    }
+    if a > MAX_INT / b {
+        fail bank_err("estimated CPU hours overflow safe integer range")
+    }
+    a * b
+}
+
+pub fn is_valid_tres_name_tail(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        if !is_tres_name_char(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_gpu_tres(tres: str) -> bool {
+    tres == "gres/gpu" || tres.starts_with("gres/gpu:")
+}
+
+pub fn validate_tres(tres: str) fails { BankError } {
+    if tres == "cpu" || tres == "billing" || tres == "node" || tres == "gres/gpu" {
+        return
+    }
+    if tres.starts_with("gres/gpu:") {
+        let model = tres[9..tres.len()]
+        if is_valid_tres_name_tail(model) {
+            return
+        }
+    }
+    if tres.starts_with("license/") {
+        let name = tres[8..tres.len()]
+        if is_valid_tres_name_tail(name) {
+            return
+        }
+    }
+    fail bank_err("unsupported TRES '$tres'; use 'cpu', 'gres/gpu', 'gres/gpu:<model>', 'billing', 'node', or 'license/<name>'")
+}
+
+pub fn validate_tres_spec(spec: str, label: str) fails { BankError } {
+    if spec.is_empty() {
+        fail bank_err("invalid $label: '$spec'")
+    }
+    let parts = spec.split(",")
+    for p in parts {
+        if p.is_empty() {
+            fail bank_err("invalid $label: '$spec'")
+        }
+        for i in 0..p.len() {
+            if !is_tres_spec_char(p.byte(i)) {
+                fail bank_err("invalid $label: '$spec'")
+            }
+        }
+    }
+}
+
+pub fn validate_free_text(value: str, label: str) fails { BankError } {
+    for ch in value.chars() {
+        let code: u32 = ch
+        if code < 0x20 || code == 0x7f {
+            fail bank_err("$label contains unsupported control characters")
+        }
+    }
+}
+
+pub fn validate_limit_int(value: str, label: str) fails { BankError } {
+    if value == "-1" {
+        return
+    }
+    let _ = parse_uint(value, label)?
+}
+
+pub fn validate_admin_level(level: str) fails { BankError } {
+    let low = ascii_lower(level)
+    if low == "none" || low == "operator" || low == "admin" || low == "administrator" {
+        return
+    }
+    fail bank_err("invalid admin level '$level'; use None, Operator, or Administrator")
+}
+
+pub fn validate_fairshare(value: str) fails { BankError } {
+    if value == "parent" {
+        return
+    }
+    let _ = parse_uint(value, "fairshare")?
+}
+
+pub fn require_flag(val: str, label: str) fails { BankError } {
+    validate_identifier(val, label)?
+}
+
+pub fn require_cluster_and_account(cluster: str, account: str) fails { BankError } {
+    require_flag(cluster, "cluster")?
+    require_flag(account, "account")?
+}
+
+/// Round non-negative decimal string half-away-from-zero (matching Go math.Round).
+pub fn round_float_str(s: str) -> i64 {
+    if !is_decimal_number(s) {
+        return 0
+    }
+    let f = std.num.parse_f64(s) ?? 0.0
+    if f <= 0.0 {
+        return 0
+    }
+    let r = f + 0.5
+    if r >= 9223372036854775807.0 {
+        return MAX_INT
+    }
+    r.to_i64()
+}
+
+/// Convert minutes to rounded whole hours (half away from zero, matching Go math.Round(mins/60.0)).
+pub fn mins_to_hrs(mins: i64) -> i64 {
+    if mins == 0 {
+        return 0
+    }
+    if mins > 0 {
+        return (mins + 30) / 60
+    }
+    let neg_abs = 0 - mins
+    0 - ((neg_abs + 30) / 60)
+}
+
+/// Convert seconds to rounded whole minutes (half away from zero).
+pub fn secs_to_mins_rounded(s: str) -> i64 {
+    if !is_decimal_number(s) {
+        return 0
+    }
+    let f = std.num.parse_f64(s) ?? 0.0
+    if f <= 0.0 {
+        return 0
+    }
+    let r = (f / 60.0) + 0.5
+    if r >= 9223372036854775807.0 {
+        return MAX_INT
+    }
+    r.to_i64()
+}
+
+/// Split string on the first occurrence of sep.
+pub fn cut_first(s: str, sep: str) -> Option<(str, str)> {
+    let idx = s.find(sep) catch {
+        NotFound { .. } => return .None
+    }
+    .Some((s[0..idx].clone(), s[(idx + sep.len())..s.len()].clone()))
+}
+
+pub fn trim_cr(s: str) -> str {
+    if s.ends_with("\r") {
+        return s[0..(s.len() - 1)].clone()
+    }
+    s.clone()
+}

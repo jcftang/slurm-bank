@@ -1,0 +1,20 @@
+@derive(std.Eq, std.Show)
+pub struct BankError {
+    pub msg: str,
+}
+
+pub fn bank_err(msg: str) -> BankError {
+    BankError { msg: msg.clone() }
+}
+
+@derive(std.Eq, std.Show)
+pub struct UsageError {
+    pub msg: str,
+}
+
+pub fn usage_err(msg: str) -> UsageError {
+    UsageError { msg: msg.clone() }
+}
+
+@derive(std.Eq, Copy)
+pub struct HelpRequested {}

@@ -1,0 +1,260 @@
+pub struct SlurmConfig {
+    pub cluster_name: str,
+    pub priority_type: str,
+    pub accounting_storage_tres: Vec<str>,
+    pub accounting_storage_enforce: Vec<str>,
+}
+
+pub fn empty_slurm_config() -> SlurmConfig {
+    SlurmConfig {
+        cluster_name: "",
+        priority_type: "",
+        accounting_storage_tres: [],
+        accounting_storage_enforce: [],
+    }
+}
+
+pub fn config_has_tres(c: SlurmConfig, tres: str) -> bool {
+    let want = ascii_lower(tres.trim())
+    for item in c.accounting_storage_tres {
+        if ascii_lower(item.trim()) == want {
+            return true
+        }
+    }
+    false
+}
+
+pub fn config_enforces_limits(c: SlurmConfig) -> bool {
+    for item in c.accounting_storage_enforce {
+        let low = ascii_lower(item.trim())
+        if low == "limits" || low == "safe" || low == "all" {
+            return true
+        }
+    }
+    false
+}
+
+pub struct SlurmAccount {
+    pub name: str,
+    pub parent_name: str,
+    pub assoc_id: i64,
+    pub cpu_limit_field: str,
+    pub tres_limits_field: str,
+}
+
+pub struct LimitUpdate {
+    pub tres: str,
+    pub mins: i64,
+}
+
+pub struct ShareState {
+    pub assoc_id: i64,
+    pub limits_field: str,
+    pub raw_field: str,
+    pub run_field: str,
+}
+
+pub struct UsageQuery {
+    pub cluster: str,
+    pub accounts: Vec<str>,
+    pub user: str,
+    pub tres: str,
+    pub show_committed: bool,
+}
+
+pub struct HistoryQuery {
+    pub cluster: str,
+    pub accounts: Vec<str>,
+    pub start_date: str,
+    pub end_date: str,
+    pub tres: str,
+}
+
+pub struct UsageRow {
+    pub account: str,
+    pub user: str,
+    pub used_mins: i64,
+    pub run_mins: i64,
+}
+
+pub struct AccountUser {
+    pub account: str,
+    pub user: str,
+}
+
+pub struct ClusterCores {
+    pub cluster: str,
+    pub cores: i64,
+}
+
+pub struct BillingWeight {
+    pub cluster: str,
+    pub partition: str,
+    pub is_default: bool,
+    pub spec: str,
+    pub weights: Map<str, f64>,
+}
+
+pub struct CoordinatorRow {
+    pub account: str,
+    pub coordinators: Vec<str>,
+}
+
+pub struct ProjectRow {
+    pub cluster: str,
+    pub account: str,
+}
+
+pub struct UserRow {
+    pub user: str,
+    pub default_account: str,
+    pub admin_level: str,
+}
+
+pub struct PolicyFields {
+    pub parent: str,
+    pub org: str,
+    pub description: str,
+    pub partition: str,
+    pub default_account: str,
+    pub admin_level: str,
+    pub qos: str,
+    pub default_qos: str,
+    pub fairshare: str,
+    pub max_jobs: str,
+    pub max_submit_jobs: str,
+    pub grp_tres: str,
+    pub max_tres_mins: str,
+}
+
+pub fn empty_policy_fields() -> PolicyFields {
+    PolicyFields {
+        parent: "",
+        org: "",
+        description: "",
+        partition: "",
+        default_account: "",
+        admin_level: "",
+        qos: "",
+        default_qos: "",
+        fairshare: "",
+        max_jobs: "",
+        max_submit_jobs: "",
+        grp_tres: "",
+        max_tres_mins: "",
+    }
+}
+
+pub struct CreateAccountOptions {
+    pub cluster: str,
+    pub account: str,
+    pub parent: str,
+    pub policy: PolicyFields,
+}
+
+pub struct ModifyAccountOptions {
+    pub cluster: str,
+    pub account: str,
+    pub policy: PolicyFields,
+}
+
+pub struct AddProjectUserOptions {
+    pub cluster: str,
+    pub account: str,
+    pub username: str,
+    pub set_default: bool,
+    pub policy: PolicyFields,
+}
+
+pub struct CreateUserOptions {
+    pub cluster: str,
+    pub account: str,
+    pub username: str,
+    pub policy: PolicyFields,
+}
+
+pub struct ModifyUserOptions {
+    pub cluster: str,
+    pub account: str,
+    pub username: str,
+    pub policy: PolicyFields,
+}
+
+pub struct ListUsersOptions {
+    pub cluster: str,
+    pub account: str,
+    pub username: str,
+    pub verbose: bool,
+    pub pipe_format: bool,
+}
+
+pub struct ListAccountsResult {
+    pub rows: Vec<ProjectRow>,
+    pub raw_text: str,
+}
+
+pub struct ListUsersResult {
+    pub rows: Vec<UserRow>,
+    pub raw_text: str,
+}
+
+pub struct BatchOutput {
+    pub stdout: str,
+    pub stderr: str,
+    pub ok: bool,
+    pub err_msg: str,
+}
+
+pub struct JobCPUTimeResult {
+    pub account: str,
+    pub cpu_time: str,
+}
+
+pub struct JobTRESElapsedResult {
+    pub account: str,
+    pub alloc_tres: str,
+    pub elapsed: str,
+}
+
+pub service Slurm {
+    fn local_cluster() -> str fails { BankError }
+    fn cluster_config(cluster: str) -> SlurmConfig fails { BankError }
+    fn list_clusters() -> Vec<str> fails { BankError }
+    fn cluster_tres(cluster: str) -> str fails { BankError }
+    fn create_cluster(cluster: str) fails { BankError }
+    fn delete_cluster(cluster: str) fails { BankError }
+    fn node_cpu_range(cluster: str) -> (i64, i64) fails { BankError }
+    fn partition_cores(cluster: str, partition: str) -> Vec<ClusterCores> fails { BankError }
+    fn partition_billing_weights(cluster: str, partition: str) -> Vec<BillingWeight> fails { BankError }
+
+    fn account_record(cluster: str, account: str) -> SlurmAccount fails { BankError }
+    fn set_account_limits(cluster: str, account: str, updates: [LimitUpdate]) fails { BankError }
+    fn account_limits(cluster: str, tres: str) -> Map<str, str> fails { BankError }
+    fn account_users(cluster: str, account: str, user: str) -> Vec<AccountUser> fails { BankError }
+
+    fn live_share_state(cluster: str, account: str, assoc_id: i64) -> ShareState fails { BankError }
+    fn live_usage(q: UsageQuery) -> Vec<UsageRow> fails { BankError }
+    fn historical_usage(q: HistoryQuery) -> Vec<UsageRow> fails { BankError }
+
+    fn create_account(opts: CreateAccountOptions) fails { BankError }
+    fn modify_account(opts: ModifyAccountOptions) fails { BankError }
+    fn delete_account(cluster: str, account: str, parent: str) fails { BankError }
+    fn set_submit_hold(cluster: str, account: str, max_submit_jobs: i64) fails { BankError }
+    fn list_accounts(cluster: str, verbose: bool, pipe_format: bool) -> ListAccountsResult fails { BankError }
+    fn add_coordinator(account: str, username: str) fails { BankError }
+    fn delete_coordinator(account: str, username: str) fails { BankError }
+    fn list_coordinators(account: str) -> Vec<CoordinatorRow> fails { BankError }
+    fn add_project_user(opts: AddProjectUserOptions) fails { BankError }
+    fn delete_project_user(cluster: str, account: str, username: str) fails { BankError }
+
+    fn create_user(opts: CreateUserOptions) fails { BankError }
+    fn modify_user(opts: ModifyUserOptions) fails { BankError }
+    fn delete_user(cluster: str, account: str, username: str) fails { BankError }
+    fn list_users(opts: ListUsersOptions) -> ListUsersResult fails { BankError }
+    fn default_account(cluster: str, username: str) -> str fails { BankError }
+    fn default_account_verbose(cluster: str, username: str) -> str fails { BankError }
+
+    fn job_cpu_time(cluster: str, account: str, job_id: i64) -> JobCPUTimeResult fails { BankError }
+    fn job_tres_elapsed(cluster: str, account: str, job_id: i64) -> JobTRESElapsedResult fails { BankError }
+    fn submit_batch(script_path: str) -> BatchOutput
+}

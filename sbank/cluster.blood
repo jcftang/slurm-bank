@@ -1,0 +1,113 @@
+fn interval_seconds(interval: str) -> i64 fails { BankError } {
+    if interval == "year" { return 60 * 60 * 24 * 365 }
+    if interval == "month" { return 60 * 60 * 24 * 30 }
+    if interval == "week" { return 60 * 60 * 24 * 7 }
+    if interval == "day" { return 60 * 60 * 24 }
+    fail bank_err("invalid interval: $interval")
+}
+
+pub fn cluster_local() -> str needs { Slurm } fails { BankError } {
+    Slurm.local_cluster()?
+}
+
+pub fn cluster_list_all() -> Vec<str> needs { Slurm } fails { BankError } {
+    Slurm.list_clusters()?
+}
+
+pub fn cluster_create(cluster: str) needs { Slurm } fails { BankError } {
+    require_flag(cluster, "cluster")?
+    Slurm.create_cluster(cluster)?
+}
+
+pub fn cluster_delete(cluster: str) needs { Slurm } fails { BankError } {
+    require_flag(cluster, "cluster")?
+    Slurm.delete_cluster(cluster)?
+}
+
+pub fn cluster_cpu_per_node(cluster: str, want_min: bool) -> i64 needs { Slurm } fails { BankError } {
+    if !cluster.is_empty() {
+        validate_identifier(cluster, "cluster")?
+    }
+    let (min_c, max_c) = Slurm.node_cpu_range(cluster)?
+    if want_min { min_c } else { max_c }
+}
+
+pub struct ClusterCapacityRow {
+    pub cluster: str,
+    pub partition: str,
+    pub cores: i64,
+    pub period: str,
+    pub hours: i64,
+    pub minutes: i64,
+    pub seconds: i64,
+}
+
+pub fn cluster_capacity(cluster: str, partition: str, interval_in: str) -> Vec<ClusterCapacityRow> needs { Slurm } fails { BankError } {
+    let interval = if interval_in.is_empty() { "year" } else { interval_in.clone() }
+    let secs_per_core = interval_seconds(interval)?
+    if !cluster.is_empty() {
+        validate_slurm_list(cluster, "cluster name")?
+    }
+    if !partition.is_empty() {
+        validate_slurm_list(partition, "partition")?
+    }
+    let core_rows = Slurm.partition_cores(cluster, partition)?
+    let rows: Vec<ClusterCapacityRow> = []
+    for c in core_rows {
+        let cpu_secs = safe_mul(c.cores, secs_per_core)?
+        let label = if c.cluster.is_empty() { "<local>" } else { c.cluster.clone() }
+        rows.push(ClusterCapacityRow {
+            cluster: move label,
+            partition: partition.clone(),
+            cores: c.cores,
+            period: interval.clone(),
+            hours: cpu_secs / 3600,
+            minutes: cpu_secs / 60,
+            seconds: cpu_secs,
+        })
+    }
+    rows
+}
+
+pub struct PartitionBillingWeight {
+    pub cluster: str,
+    pub partition: str,
+    pub is_default: bool,
+    pub tres_billing_weights: str,
+    pub weights: Map<str, f64>,
+}
+
+pub fn cluster_billing_weights(cluster_in: str, partition: str) -> Vec<PartitionBillingWeight> needs { Slurm } fails { BankError } {
+    let cluster = cluster_in.clone()
+    if !cluster.is_empty() {
+        validate_identifier(cluster, "cluster")?
+    } else {
+        let c = cluster_local() catch {
+            BankError { .. } => fail bank_err("no cluster specified, and unable to determine local cluster")
+        }
+        if c.is_empty() {
+            fail bank_err("no cluster specified, and unable to determine local cluster")
+        }
+        cluster = c
+    }
+    if !partition.is_empty() {
+        validate_identifier(partition, "partition")?
+    }
+    let raw_rows = Slurm.partition_billing_weights(cluster, partition)?
+    let rows: Vec<PartitionBillingWeight> = []
+    for r in raw_rows {
+        let weights = if r.weights.is_empty() && !r.spec.is_empty() {
+            parse_billing_weights(r.spec)
+        } else {
+            r.weights
+        }
+        rows.push(PartitionBillingWeight {
+            cluster: r.cluster.clone(),
+            partition: r.partition.clone(),
+            is_default: r.is_default,
+            tres_billing_weights: r.spec.clone(),
+            weights: move weights,
+        })
+    }
+    rows
+}

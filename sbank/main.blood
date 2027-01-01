@@ -1,0 +1,32 @@
+pub fn main() -> u8 {
+    provide { std.sys.Host, Posix, Output.Stdio } {
+        let args = std.os.args()
+        let parsed = parse_root_args(args.view_of())
+        if parsed.done {
+            return parsed.exit_code
+        }
+        if parsed.debug {
+            provide {
+                HostInfo.Os,
+                Locker.File,
+                AuditLedger.File,
+                DebugLog.Stderr,
+                CommandRunner.Os(true),
+                Slurm.Exec,
+            } {
+                dispatch_subcommand(parsed.subcmd, parsed.rest.view_of())
+            }
+        } else {
+            provide {
+                HostInfo.Os,
+                Locker.File,
+                AuditLedger.File,
+                DebugLog.Off,
+                CommandRunner.Os(false),
+                Slurm.Exec,
+            } {
+                dispatch_subcommand(parsed.subcmd, parsed.rest.view_of())
+            }
+        }
+    }
+}
