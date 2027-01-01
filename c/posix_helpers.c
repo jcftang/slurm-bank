@@ -15,22 +15,36 @@
 #include <unistd.h>
 
 // Open lock file (0644) and acquire a non-blocking exclusive flock.
-// Returns fd >= 0 on success, -2 if contended (EWOULDBLOCK/EAGAIN), -1 on error.
+// Returns:
+//   >= 0            : locked file descriptor
+//   -1              : open() failed (or invalid path)
+//   -2              : lock contended (EWOULDBLOCK / EAGAIN)
+//   -(100 + errno)  : other flock() failure (ENOLCK, EOPNOTSUPP, etc.)
 int32_t sbank_flock_open_nb(const char *path) {
     if (path == NULL) {
         return -1;
     }
-    int fd = open(path, O_CREAT | O_WRONLY, 0644);
+    int fd;
+    do {
+        fd = open(path, O_CREAT | O_WRONLY, 0644);
+    } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
         return -1;
     }
-    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+    int rc;
+    do {
+        rc = flock(fd, LOCK_EX | LOCK_NB);
+    } while (rc != 0 && errno == EINTR);
+    if (rc != 0) {
         int err = errno;
         close(fd);
         if (err == EWOULDBLOCK || err == EAGAIN) {
             return -2;
         }
-        return -1;
+        if (err <= 0) {
+            return -100;
+        }
+        return -(100 + err);
     }
     return (int32_t)fd;
 }
@@ -62,11 +76,18 @@ int32_t sbank_audit_append_locked(const char *path, const uint8_t *data, size_t 
     if (path == NULL) {
         return -1;
     }
-    int fd = open(path, O_CREAT | O_WRONLY | O_APPEND, 0640);
+    int fd;
+    do {
+        fd = open(path, O_CREAT | O_WRONLY | O_APPEND, 0640);
+    } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
         return -1;
     }
-    if (flock(fd, LOCK_EX) != 0) {
+    int flock_rc;
+    do {
+        flock_rc = flock(fd, LOCK_EX);
+    } while (flock_rc != 0 && errno == EINTR);
+    if (flock_rc != 0) {
         close(fd);
         return -2;
     }
@@ -107,7 +128,7 @@ int32_t sbank_current_username(uint8_t *buf, size_t cap) {
     if (buf == NULL || cap == 0) {
         return -1;
     }
-    struct passwd *pw = getpwuid(geteuid());
+    struct passwd *pw = getpwuid(getuid());
     if (pw == NULL || pw->pw_name == NULL) {
         return -1;
     }

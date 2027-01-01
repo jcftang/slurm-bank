@@ -87,7 +87,10 @@ struct StatementReq {
 fn default_sreport_end_date() -> str needs { std.sys.Clock } {
     let now = std.sys.Clock.wall()
     let plus_48h = std.time.Timestamp { ns: now.ns + 48 * 3600 * 1000000000 }
-    std.time.format_date(std.time.utc(plus_48h).date)
+    let dt = std.time.local(plus_48h) catch {
+        std.sys.IoError { .. } => std.time.utc(plus_48h)
+    }
+    std.time.format_date(dt.date)
 }
 
 fn normalize_statement_request(opts: StatementOptions) -> StatementReq needs { Slurm, HostInfo, std.sys.Clock } fails { BankError } {

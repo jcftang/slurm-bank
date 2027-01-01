@@ -87,15 +87,118 @@ test "file_locker_contention_and_release" {
     provide { std.sys.Host, Posix, Locker.File } {
         let tmp = std.r#test.TempDir.with_prefix("sbank-lock-test")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        // Use tmp.path via Env override test would mutate process env; verify direct flock_open_nb contention.
+        // Verify direct flock_open_nb acquisition, contention, release, and open failure.
         let lock_path = std.path.join(tmp.path(), lock_filename("hpc", "acct-a"))
         let fd1 = posix_flock_open_nb(lock_path)?
         assert fd1 >= 0
+        assert decode_flock_open_rc(fd1) is .Acquired { fd: _ }
         let fd2 = posix_flock_open_nb(lock_path)?
         assert fd2 == -2
+        assert decode_flock_open_rc(fd2) is .Contended
         posix_flock_close(fd1)
         let fd3 = posix_flock_open_nb(lock_path)?
         assert fd3 >= 0
         posix_flock_close(fd3)
+
+        let missing_path = std.path.join(tmp.path(), "no-such-dir/lock.file")
+        let fd_missing = posix_flock_open_nb(missing_path)?
+        assert fd_missing == -1
+        assert decode_flock_open_rc(fd_missing) is .OpenFailed
+    }
+}
+
+test "decode_flock_open_rc_distinguishes_errors" {
+    match decode_flock_open_rc(0) {
+        .Acquired { fd } => assert fd == 0
+        _ => assert false
+    }
+    match decode_flock_open_rc(7) {
+        .Acquired { fd } => assert fd == 7
+        _ => assert false
+    }
+    assert decode_flock_open_rc(-1) is .OpenFailed
+    assert decode_flock_open_rc(-2) is .Contended
+    match decode_flock_open_rc(-137) {
+        .FlockFailed { errno } => assert errno == 37
+        _ => assert false
+    }
+    match decode_flock_open_rc(-145) {
+        .FlockFailed { errno } => assert errno == 45
+        _ => assert false
+    }
+    match decode_flock_open_rc(-100) {
+        .FlockFailed { errno } => assert errno == 0
+        _ => assert false
+    }
+}
+
+layer TestZoneClock(wall_ns_v: i64, offset_secs: i64, fail_zone: bool): std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: wall_ns_v } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        if fail_zone {
+            fail std.sys.io(std.sys.IoKind.Invalid, "zone unavailable")
+        }
+        offset_secs
+    }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+test "default_sreport_end_date_uses_local_zone_and_utc_fallback" {
+    // 2026-03-01T23:30:00Z -> +48h = 2026-03-03T23:30:00Z
+    let ts_late = std.time.parse_rfc3339("2026-03-01T23:30:00Z")?
+    provide { TestZoneClock(ts_late.ns, 3600, false) } {
+        assert default_sreport_end_date() == "2026-03-04"
+    }
+    provide { TestZoneClock(ts_late.ns, -36000, false) } {
+        assert default_sreport_end_date() == "2026-03-03"
+    }
+    provide { TestZoneClock(ts_late.ns, 0, true) } {
+        assert default_sreport_end_date() == "2026-03-03"
+    }
+
+    // 2026-03-01T01:00:00Z -> +48h = 2026-03-03T01:00:00Z
+    let ts_early = std.time.parse_rfc3339("2026-03-01T01:00:00Z")?
+    provide { TestZoneClock(ts_early.ns, -18000, false) } {
+        assert default_sreport_end_date() == "2026-03-02"
+    }
+
+    // Live host clock returns valid YYYY-MM-DD date string.
+    provide { std.sys.Host } {
+        let d = default_sreport_end_date()
+        assert is_yyyymmdd(d)
+    }
+}
+
+test "lock_status_error_distinguishes_non_contention_flock_errno" {
+    let target = LockTarget {
+        lock_dir: "/locks",
+        lock_path: "/locks/sbank.hpc_acct-a.123.lock",
+        cluster: "hpc",
+        account: "acct-a",
+    }
+    assert lock_status_error(decode_flock_open_rc(3), target).is_none()
+
+    match lock_status_error(decode_flock_open_rc(-137), target) {
+        .Some(e) => {
+            assert e.msg == "failed to acquire lock /locks/sbank.hpc_acct-a.123.lock (errno=37)"
+            assert !e.msg.contains("not writable")
+        }
+        .None => assert false
+    }
+    match lock_status_error(decode_flock_open_rc(-2), target) {
+        .Some(e) => assert e.msg == "another sbank deposit/deduct operation is already changing acct-a on hpc"
+        .None => assert false
+    }
+    match lock_status_error(decode_flock_open_rc(-1), target) {
+        .Some(e) => assert e.msg.contains("lock directory /locks is not writable")
+        .None => assert false
+    }
+}
+
+test "posix_current_username_returns_nonempty" {
+    provide { Posix } {
+        let u = posix_current_username()
+        assert !u.is_empty()
     }
 }

@@ -8,6 +8,27 @@ pub extern service Posix {
     fn is_executable(path: std.ffi.CStr) -> i32 = "sbank_is_executable"
 }
 
+@derive(Copy)
+pub enum FlockOpenStatus {
+    Acquired { fd: i32 },
+    OpenFailed,
+    Contended,
+    FlockFailed { errno: i32 },
+}
+
+pub fn decode_flock_open_rc(rc: i32) -> FlockOpenStatus {
+    if rc >= 0 {
+        return .Acquired { fd: rc }
+    }
+    if rc == -2 {
+        return .Contended
+    }
+    if rc <= -100 {
+        return .FlockFailed { errno: -(rc + 100) }
+    }
+    .OpenFailed
+}
+
 pub fn posix_flock_open_nb(path: str) -> i32 needs { Posix } fails { BankError } {
     provide { std.mem.Arena } {
         let cpath = std.ffi.CStr.from_str(path) catch {

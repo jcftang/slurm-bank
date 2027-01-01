@@ -96,6 +96,30 @@ pub service Locker {
     fn unlock(move handle: LockHandle)
 }
 
+pub struct LockTarget {
+    pub lock_dir: str,
+    pub lock_path: str,
+    pub cluster: str,
+    pub account: str,
+}
+
+pub fn lock_status_error(status: FlockOpenStatus, target: LockTarget) -> Option<BankError> {
+    match status {
+        .Acquired { fd: _ } => .None
+        .Contended => .Some(bank_err("another sbank deposit/deduct operation is already changing ${target.account} on ${target.cluster}"))
+        .FlockFailed { errno } => .Some(bank_err("failed to acquire lock ${target.lock_path} (errno=$errno)"))
+        .OpenFailed => .Some(bank_err("lock directory ${target.lock_dir} is not writable; set SLURMBANK_LOCK_DIR to a writable shared directory"))
+    }
+}
+
+fn release_fds(fds: [i32]) needs { Posix } {
+    let i = fds.len()
+    while i > 0 {
+        i -= 1
+        posix_flock_close(fds[i])
+    }
+}
+
 pub layer Locker.File: Locker needs { Posix, std.sys.Fs, std.sys.Env } {
     fn lock(cluster: str, accounts: [str]) -> LockHandle fails { BankError } {
         let ordered = canonical_accounts(accounts)
@@ -113,42 +137,34 @@ pub layer Locker.File: Locker needs { Posix, std.sys.Fs, std.sys.Env } {
         let keys: Vec<str> = []
         for acct in ordered {
             let lock_path = std.path.join(lock_dir, lock_filename(cluster, acct))
-            let fd = posix_flock_open_nb(lock_path) catch {
+            let rc = posix_flock_open_nb(lock_path) catch {
                 e => {
-                    let i = fds.len()
-                    while i > 0 {
-                        i -= 1
-                        posix_flock_close(fds[i])
-                    }
+                    release_fds(fds.view_of())
                     fail e
                 }
             }
-            if fd == -2 {
-                let i = fds.len()
-                while i > 0 {
-                    i -= 1
-                    posix_flock_close(fds[i])
+            let status = decode_flock_open_rc(rc)
+            match status {
+                .Acquired { fd } => fds.push(fd)
+                _ => {
+                    release_fds(fds.view_of())
+                    let target = LockTarget {
+                        lock_dir: lock_dir.clone(),
+                        lock_path: lock_path.clone(),
+                        cluster: cluster.clone(),
+                        account: acct.clone(),
+                    }
+                    match lock_status_error(status, target) {
+                        .Some(e) => fail e
+                        .None => fail bank_err("failed to acquire lock $lock_path")
+                    }
                 }
-                fail bank_err("another sbank deposit/deduct operation is already changing $acct on $cluster")
             }
-            if fd < 0 {
-                let i = fds.len()
-                while i > 0 {
-                    i -= 1
-                    posix_flock_close(fds[i])
-                }
-                fail bank_err("lock directory $lock_dir is not writable; set SLURMBANK_LOCK_DIR to a writable shared directory")
-            }
-            fds.push(fd)
         }
         LockHandle { fds: move fds, keys: move keys }
     }
 
     fn unlock(move handle: LockHandle) {
-        let i = handle.fds.len()
-        while i > 0 {
-            i -= 1
-            posix_flock_close(handle.fds[i])
-        }
+        release_fds(handle.fds.view_of())
     }
 }
